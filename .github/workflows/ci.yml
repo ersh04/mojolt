@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# Pull requests require only read access to repository contents.
+permissions:
+  contents: read
+
+# Cancel obsolete runs for the same branch or pull request.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Linux / ${{ matrix.cc }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      # Both compilers should report their results even if one fails.
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+    env:
+      CC: ${{ matrix.cc }}
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: '3.14'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Verify native compiler
+        run: |
+          "$CC" --version
+          ldd --version
+
+      - name: Install locked dependencies
+        # Keep the existing Mojo 1.2.0 dependency and reject lockfile drift.
+        run: uv sync --locked
+
+      - name: Report toolchain versions
+        run: |
+          uv --version
+          uv run --locked python --version
+          uv run --locked mojo --version
+
+      - name: Build and run all regression tests
+        # The existing entry point builds the native bridge, Mojo package,
+        # fixtures and examples, then discovers and runs the Python tests.
+        run: uv run --locked python scripts/test.py
