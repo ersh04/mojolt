@@ -45,5 +45,5 @@ test-unit = "python scripts/test.py --suite unit"
 test-integration = "python scripts/test.py --suite integration"
 
 [feature.package.tasks]
-build-conda = { cmd = "rattler-build build --recipe recipe/recipe.yaml --output-dir output -c https://conda.modular.com/max -c https://prefix.dev/conda-forge", depends-on = ["check-versions"] }
+build-conda = { cmd = "python scripts/build_conda.py", depends-on = ["check-versions"] }
 test-conda = "python scripts/test_conda.py --channel output"

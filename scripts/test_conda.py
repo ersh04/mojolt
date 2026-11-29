@@ -44,8 +44,8 @@ def channel_package(channel, version):
     name, package = max(candidates, key=lambda item: (item[1]["build_number"], item[1].get("timestamp", 0)))
     digest = hashlib.sha256((channel / "linux-64" / name).read_bytes()).hexdigest()
     if digest != package["sha256"]:
-        raise ValueError(f"Channel index is stale for {name}; increment recipe build.number "
-                         "and rebuild, or build into a fresh channel directory")
+        raise ValueError(f"Channel index is stale for {name}; "
+                         "run pixi run --locked -e package build-conda to create a new indexed build")
     return package
 
 

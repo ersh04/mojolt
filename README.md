@@ -129,7 +129,12 @@ pixi run --locked -e package build-conda
 ```
 
 The output is `output/linux-64/mojolt-1.2.0-<build>.conda`, with channel indexes
-in `output/linux-64` and `output/noarch`. The recipe compiles only `native` and
+in `output/linux-64` and `output/noarch`. The `build-conda` task uses
+`rattler-build publish` with a fixed local destination (`output`) and a relative
+build-number increment (`+1`). Repeated builds receive new artifact names and
+refresh the channel index without overwriting earlier builds. Intermediate build
+files are placed in `build/conda-channel`; nothing is uploaded to an external
+service. The recipe compiles only `native` and
 `package`; it does not build examples or test fixtures for distribution. The
 installed layout is:
 
@@ -241,13 +246,18 @@ Inherited import paths and compiler overrides are removed.
 The installer checks the actual archive SHA-256 against the channel index and
 pins the selected build. It rejects stale indexes rather than testing a cached
 package with the same version. Conda build numbers identify immutable artifacts;
-increment `build.number` before rebuilding changed contents for the same version.
+the local `build-conda` task increments the number automatically. If an older
+build left a stale index, run `pixi run --locked -e package build-conda`, then
+repeat `test-conda`. For distributed releases, increment the recipe
+`build.number` when changing contents without changing the package version.
 
 The installed-package checks cover imports, package metadata, native symbols,
 object/static linking, standalone applications, client connections, text and
 binary exchange, and clean shutdown. The complete existing regression suite
 then runs against fixtures built with the installed `.mojoc` and object.
-To retain the environment for inspection, provide an empty external directory:
+To retain the environment for inspection, provide an empty external directory.
+Choose a new directory for every run; omit `--workspace` to create and clean up
+a fresh temporary workspace automatically:
 
 ```sh
 pixi run --locked -e package test-conda --workspace /tmp/mojolt-consumer
