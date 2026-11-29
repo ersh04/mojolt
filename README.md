@@ -225,6 +225,33 @@ The native transport supports IPv4 and IPv6 on Linux. TLS is not implemented in 
 
 The message handler runs on its owning reactor thread. Long computations, database calls, or other blocking operations delay that worker's other connections. The shutdown deadline bounds network draining after callbacks return; it cannot preempt a blocked callback. Queue commands discarded during stopping are not acknowledged individually. Linux is the supported platform; other operating systems and Python interpreter interop on workers are not validated.
 
+## CI and releases
+
+[GitHub Actions](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) builds
+all targets and runs the complete test suite on Ubuntu 24.04 x86_64 for pushes,
+pull requests, and manual runs. The environment uses Python 3.14, Mojo 1.2.0,
+and dependencies from `uv.lock`. All referenced actions use the MIT license and
+are pinned to commit SHAs.
+
+Successful runs retain a package under the workflow's **Artifacts** for 14 days.
+It contains `build/mojolt.mojoc`, `build/transport.o`, the sources, examples,
+tests, build scripts, and the MIT license. `SHA256SUMS` verifies the archive.
+The precompiled library requires Mojo 1.2.0 on Linux x86_64; examples are
+provided as source and can be built with the included scripts.
+
+Pushing a tag that exactly matches `v` plus the version in `pyproject.toml`
+creates a GitHub Release after the build and tests pass. For version `0.2.0`:
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The release includes the tested package, its checksum, and generated release
+notes. Update the project version and `uv.lock` together before tagging a new
+version. Publication uses the built-in `GITHUB_TOKEN`; no additional secrets
+are required. Only the release job has repository write permission.
+
 ## License
 
 Distributed under the [MIT License](LICENSE).
