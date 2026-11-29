@@ -2,15 +2,7 @@
 
 ![Mojolt logo](mojolt_logo.png)
 
-[![CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/ci.yml)
-
-[![CodeQL](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml)
-
-[![Mojo](https://img.shields.io/badge/Mojo-1.2.0-orange)](https://mojolang.org/)
-
-[![Platform](https://img.shields.io/badge/platform-Linux-blue)](https://kernel.org/)
-
-[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) [![CodeQL](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml) [![Mojo](https://img.shields.io/badge/Mojo-1.2.0-orange)](https://mojolang.org/) [![Platform](https://img.shields.io/badge/platform-Linux-blue)](https://kernel.org/) [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
 Mojolt is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.2.0 on Linux**.
 
