@@ -55,6 +55,7 @@ def write_workspace(workspace, channel, version, package):
     quote = json.dumps
     manifest = f'''[workspace]
 name = "mojolt-installed-test"
+requires-pixi = "==0.84.2"
 channels = [{quote(channel_url)}, "https://conda.modular.com/max", "https://prefix.dev/conda-forge"]
 platforms = [{{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34" }}]
 

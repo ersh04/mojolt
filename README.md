@@ -100,18 +100,21 @@ commands accept different options in Mojo 1.2.0.
 
 ## Pixi development and Conda packaging
 
-The tested packaging tools are **Pixi 0.79.0**, **rattler-build 0.81.0**, and
+The tested packaging tools are **Pixi 0.84.2**, **rattler-build 0.81.0**, and
 **pixi-build-rattler-build 0.4.8**. `pixi.lock` records the development and package
 build environments. Only **Linux x86-64 (`linux-64`)** is supported by this
-recipe. The platform entry uses the syntax verified for
-[Pixi 0.79.0](https://pixi.prefix.dev/v0.79.0/reference/pixi_manifest/#platforms).
+recipe. The platform entry uses the `platform` field, verified with the
+[Pixi 0.84.2 release](https://github.com/prefix-dev/pixi/releases/tag/v0.84.2).
 Mojo 1.2.0 requires an x86-64-v3 CPU, glibc 2.34+, and a C compiler used
 as a linker; see the official [system requirements](https://mojolang.org/docs/requirements/).
 No GPU is required.
 
-From a checkout, install and run the Pixi development environment:
+The workspace requires exactly Pixi 0.84.2. If Pixi is already installed,
+select this release with `pixi self-update --version 0.84.2`. From a checkout,
+verify the installed version and run the development environment:
 
 ```sh
+pixi --version
 pixi install --locked
 pixi run build
 pixi run test
@@ -167,6 +170,7 @@ with the absolute file URL of your `output` directory:
 ```toml
 [workspace]
 name = "mojolt-app"
+requires-pixi = "==0.84.2"
 channels = [
     "file:///absolute/path/to/mojolt/output",
     "https://conda.modular.com/max",

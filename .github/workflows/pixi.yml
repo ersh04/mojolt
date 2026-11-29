@@ -32,12 +32,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install verified Pixi 0.79.0
+      - name: Install verified Pixi 0.84.2
         run: |
           curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/prefix-dev/pixi/releases/download/v0.79.0/pixi-x86_64-unknown-linux-musl.tar.gz \
+            https://github.com/prefix-dev/pixi/releases/download/v0.84.2/pixi-x86_64-unknown-linux-musl.tar.gz \
             --output "$RUNNER_TEMP/pixi.tar.gz"
-          echo "b9b6dd2bdf4e0043c2c0cd6d15334a26c6851121bf5ae16c39b69add598bafdc  $RUNNER_TEMP/pixi.tar.gz" | sha256sum --check --strict
+          echo "6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae  $RUNNER_TEMP/pixi.tar.gz" | sha256sum --check --strict
           mkdir -p "$RUNNER_TEMP/pixi-bin"
           tar -xzf "$RUNNER_TEMP/pixi.tar.gz" -C "$RUNNER_TEMP/pixi-bin" pixi
           echo "$RUNNER_TEMP/pixi-bin" >> "$GITHUB_PATH"

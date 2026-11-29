@@ -5,7 +5,7 @@ description = "WebSocket client and epoll server for Mojo 1.2.0"
 channels = ["https://conda.modular.com/max", "https://prefix.dev/conda-forge"]
 platforms = [{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34" }]
 preview = ["pixi-build"]
-requires-pixi = ">=0.79.0,<0.80"
+requires-pixi = "==0.84.2"
 license = "MIT"
 license-file = "LICENSE"
 homepage = "https://github.com/ersh04/mojolt"
