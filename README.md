@@ -2,6 +2,16 @@
 
 ![Mojolt logo](mojolt_logo.png)
 
+[![CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/ci.yml)
+
+[![CodeQL](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml)
+
+[![Mojo](https://img.shields.io/badge/Mojo-1.2.0-orange)](https://mojolang.org/)
+
+[![Platform](https://img.shields.io/badge/platform-Linux-blue)](https://kernel.org/)
+
+[![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+
 Mojolt is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.2.0 on Linux**.
 
 It provides a synchronous client, a server built around nonblocking sockets and `epoll`, and a separate protocol implementation that can be tested without a network connection. The server delivers complete messages to your handler and supports both a direct single-threaded reactor and independent worker reactors.
