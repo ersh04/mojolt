@@ -60,3 +60,9 @@ Desktop.ini
 
 # IDE settings
 /.vscode
+
+# Conda packages and generated local channel indexes
+/output/
+/channel/
+*.conda
+*.tar.bz2

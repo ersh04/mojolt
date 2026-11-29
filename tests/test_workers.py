@@ -11,11 +11,12 @@ import unittest
 import test_integration as wire
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD = Path(os.environ.get("MOJOLT_BUILD_DIR", ROOT / "build"))
 
 
 @contextmanager
 def worker_server(host="127.0.0.1", count=2, pin=False, affinity=None):
-    command = [os.environ.get("MOJOLT_WORKER_FIXTURE", str(ROOT / "build/worker-fixture")), host, str(count)]
+    command = [os.environ.get("MOJOLT_WORKER_FIXTURE", str(BUILD / "worker-fixture")), host, str(count)]
     if pin:
         command.append("pin")
     def restrict():

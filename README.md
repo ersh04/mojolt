@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) [![CodeQL](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml) [![Mojo](https://img.shields.io/badge/Mojo-1.2.0-orange)](https://mojolang.org/) [![Platform](https://img.shields.io/badge/platform-Linux-blue)](https://kernel.org/) [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Mojolt is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.2.0 on Linux**.
+Mojolt **1.2.0** is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.2.0 on Linux**.
 
 It provides a synchronous client, a server built around nonblocking sockets and `epoll`, and a separate protocol implementation that can be tested without a network connection. The server delivers complete messages to your handler and supports both a direct single-threaded reactor and independent worker reactors.
 
@@ -42,6 +42,254 @@ MOJO=/path/to/mojo python3 scripts/test.py
 
 The build script checks the compiler version. It generates `build/mojolt.mojoc` and `build/transport.o`; rebuild these files when changing SDK versions.
 
+## Component builds and toolchains
+
+The original `python scripts/build.py`, `python scripts/build.py echo
+example-client`, and `python scripts/test.py` commands retain their behavior.
+The build script also supports independent operations:
+
+| Operation | uv command | Pixi task |
+| --- | --- | --- |
+| Native object and static archive | `uv run python scripts/build.py native` | `pixi run build-native` |
+| Precompiled Mojo library, without C or examples | `uv run python scripts/build.py package` | `pixi run build-package` |
+| All example applications and their prerequisites | `uv run python scripts/build.py examples` | `pixi run build-examples` |
+| Test binaries and their prerequisites | `uv run python scripts/build.py test-binaries` | `pixi run python scripts/build.py test-binaries` |
+| All components | `uv run python scripts/build.py` | `pixi run build` |
+| Build all components and run all tests | `uv run python scripts/test.py` | `pixi run test` |
+
+The native operation can also run directly as `python3 scripts/build.py native`
+with only Python and the C toolchain installed. Combine operations to build
+only the library artifacts:
+
+```sh
+uv run python scripts/build.py native package
+```
+
+The build configuration accepts the following environment variables and matching
+CLI options. Tool commands and flags are split into arguments without invoking a
+shell. Paths are resolved at runtime; no installation prefix is embedded in the
+build configuration.
+
+| Environment variable | CLI option | Purpose |
+| --- | --- | --- |
+| `MOJO` | `--mojo` | Mojo 1.2.0 compiler executable or wrapper command |
+| `CC` | `--cc` | C compiler executable or wrapper command |
+| `AR` | `--ar` | Static archiver, default `ar` |
+| `CPPFLAGS` | `--cppflags` | Native preprocessor flags |
+| `CFLAGS` | `--cflags` | Native compilation flags |
+| `LDFLAGS` | `--ldflags` | Final application/shared-library linker flags |
+| `MOJOFLAGS` | `--mojo-flags` | Flags for `mojo build` |
+| `MOJO_PRECOMPILE_FLAGS` | `--precompile-flags` | Flags for `mojo precompile` |
+| `MOJOLT_BUILD_DIR` | `--build-dir` / `--output-dir` | Artifact directory, default `build` |
+
+An explicit `MOJO` or `--mojo` takes precedence. Otherwise, an active Conda
+prefix is preferred, followed by the repository's uv environment and `mojo` on
+`PATH`. The compiler version is checked before precompilation. Use separate
+output directories when switching toolchains. For example:
+
+```sh
+CC=clang CFLAGS="-O2" MOJOLT_BUILD_DIR=build/clang uv run python scripts/test.py
+uv run python scripts/test.py --no-build --build-dir build/clang --suite integration
+```
+
+`LDFLAGS` accepts linker arguments and conventional `-Wl,a,b` lists. These are
+forwarded through Mojo's verified `-Xlinker` option when building applications.
+They are not used for the intermediate `cc -r` operation, which has no entry
+point. Mojo build flags and precompile flags are separate because the two
+commands accept different options in Mojo 1.2.0.
+
+## Pixi development and Conda packaging
+
+The tested packaging tools are **Pixi 0.79.0**, **rattler-build 0.81.0**, and
+**pixi-build-rattler-build 0.4.8**. `pixi.lock` records the development and package
+build environments. Only **Linux x86-64 (`linux-64`)** is supported by this
+recipe. The platform entry uses the syntax verified for
+[Pixi 0.79.0](https://pixi.prefix.dev/v0.79.0/reference/pixi_manifest/#platforms).
+Mojo 1.2.0 requires an x86-64-v3 CPU, glibc 2.34+, and a C compiler used
+as a linker; see the official [system requirements](https://mojolang.org/docs/requirements/).
+No GPU is required.
+
+From a checkout, install and run the Pixi development environment:
+
+```sh
+pixi install --locked
+pixi run build
+pixi run test
+```
+
+Build an indexed local Conda channel, including the recipe's installed-package
+smoke test:
+
+```sh
+pixi install --locked -e package
+pixi run --locked -e package build-conda
+```
+
+The output is `output/linux-64/mojolt-1.2.0-<build>.conda`, with channel indexes
+in `output/linux-64` and `output/noarch`. The recipe compiles only `native` and
+`package`; it does not build examples or test fixtures for distribution. The
+installed layout is:
+
+| Installed path, relative to the environment prefix | Contents |
+| --- | --- |
+| `lib/mojo/mojolt.mojoc` | Precompiled `mojolt` package |
+| `lib/mojolt/transport.o` | Combined native socket, thread, and control bridge |
+| `lib/libmojolt_native.a` | Equivalent static archive |
+| `include/mojolt/` | Native control and thread headers |
+| `share/mojolt/examples/` | Example Mojo sources |
+| `share/licenses/mojolt/LICENSE` | MIT license |
+| `share/doc/mojolt/README.md` | Usage documentation |
+
+The `.mojoc` location follows the official [Mojo packaging guide](https://mojolang.org/docs/tools/packaging/),
+so installed imports do not require `-I`. The package pins `mojo-compiler` to
+**exactly 1.2.0** and declares the glibc floor. Precompiled files are tied to
+their compiler version; see [`mojo precompile`](https://mojolang.org/docs/cli/precompile/).
+No application-level runtime libraries are added. Pixi, rattler-build, Python,
+and the native compiler are development/build tools; Mojo and its existing SDK
+runtime dependencies remain required.
+
+The native Pixi backend is also supported:
+
+```sh
+pixi build --output-dir dist/conda
+```
+
+This writes `.conda` archives to `dist/conda`. Use the `build-conda` task when an
+indexed local channel is needed for the installation commands below.
+
+### Install into an independent Mojo project
+
+Mojolt is not published to an external Conda channel by this configuration.
+First build the local channel above. Create a directory outside the Mojolt
+checkout and save this as its `pixi.toml`, replacing both local channel URLs
+with the absolute file URL of your `output` directory:
+
+```toml
+[workspace]
+name = "mojolt-app"
+channels = [
+    "file:///absolute/path/to/mojolt/output",
+    "https://conda.modular.com/max",
+    "https://prefix.dev/conda-forge",
+]
+platforms = [{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34" }]
+
+[dependencies]
+mojolt = { version = "==1.2.0", channel = "file:///absolute/path/to/mojolt/output" }
+
+[tasks]
+build = 'mojo build app.mojo -Xlinker "$CONDA_PREFIX/lib/mojolt/transport.o" -o app'
+start = "./app"
+```
+
+Save the message-handler example below as `app.mojo`, then run:
+
+```sh
+pixi install
+pixi run build
+pixi run start
+```
+
+The `glibc` field on the platform raises Pixi's solve-time baseline to the
+SDK's required version. The compiler is installed through Mojolt's exact dependency. Import paths such
+as `from mojolt.websockets.sync.server import Server` remain unchanged. The
+Pixi task expands `CONDA_PREFIX` inside the active environment, so a host shell
+does not need that variable to be set. For the equivalent static link, replace
+`$CONDA_PREFIX/lib/mojolt/transport.o` with
+`$CONDA_PREFIX/lib/libmojolt_native.a` in the task.
+
+### Native linking contract
+
+Native calls remain direct `external_call` calls. Importing `.mojoc` does not
+supply the C bridge to the application linker; one explicit native input is
+required. The negative compilation test runs with inherited compiler settings
+removed, and confirms that the package does not auto-link its bridge. Both
+installed forms are tested with standalone single-reactor and
+two-worker WebSocket servers, a Mojo client, binary/text echo, and graceful
+shutdown.
+
+| Approach | Verification and decision |
+| --- | --- |
+| Relocatable `transport.o` | Existing behavior; retained as the default and exercised by the complete regression suite. |
+| Static `libmojolt_native.a` | Same combined object and direct calls; installed as an alternative and tested through WebSocket exchanges. |
+| Shared native library | Explicit linking compiled and ran a native-symbol probe, but requires a runtime library location. It is not installed or used by the package. |
+| Compiler system-libraries setting | Mojo 1.2.0 compiled and ran a native-symbol probe with the archive path in `MODULAR_MOJO_MAX_SYSTEM_LIBS`. This is environment configuration, rather than `.mojoc` metadata; the package does not set it. |
+
+`python scripts/build.py native --shared` can build an experimental
+`libmojolt_native.so` for explicit linking. It is not a supported deployment
+mode. The official [C FFI documentation](https://mojolang.org/docs/manual/c-ffi/)
+distinguishes direct symbol calls from runtime loading through `OwnedDLHandle`.
+Replacing calls with dynamic lookup would require changing library ownership
+and failure behavior; the package keeps the existing FFI and runtime behavior.
+
+### Validate an installed package
+
+```sh
+pixi run --locked -e package test-conda
+```
+
+This creates a temporary Pixi workspace outside the source tree, installs
+Mojolt from `output`, and copies test consumers, native C test inputs, and the test
+runner. It does not copy `src`, a source-package symlink, or a local `.mojoc`.
+All Mojo consumers compile against the installed package without `-I`.
+Inherited import paths and compiler overrides are removed.
+
+The installer checks the actual archive SHA-256 against the channel index and
+pins the selected build. It rejects stale indexes rather than testing a cached
+package with the same version. Conda build numbers identify immutable artifacts;
+increment `build.number` before rebuilding changed contents for the same version.
+
+The installed-package checks cover imports, package metadata, native symbols,
+object/static linking, standalone applications, client connections, text and
+binary exchange, and clean shutdown. The complete existing regression suite
+then runs against fixtures built with the installed `.mojoc` and object.
+To retain the environment for inspection, provide an empty external directory:
+
+```sh
+pixi run --locked -e package test-conda --workspace /tmp/mojolt-consumer
+```
+
+Source tests can also be run independently after building their binaries:
+
+```sh
+pixi run python scripts/build.py test-binaries
+pixi run python scripts/test.py --no-build --suite unit
+pixi run python scripts/test.py --no-build --suite integration
+```
+
+[Pixi packaging CI](.github/workflows/pixi.yml) builds the recipe, runs source
+regressions, installs from the local channel into a clean external workspace,
+runs installed-package regressions, and uploads the tested `.conda` archive and
+logs. It has only `contents: read` permission and does not publish externally.
+The existing uv CI remains independent.
+
+### Prepare a Conda release
+
+Keep the versions in `pyproject.toml`, both version fields in `pixi.toml`, and
+`recipe/recipe.yaml` consistent. The `check-versions` task rejects drift. Update
+both lockfiles after changing versions or dependencies:
+
+```sh
+uv lock
+pixi lock
+pixi run check-versions
+uv run --locked python scripts/test.py
+pixi run --locked -e package build-conda
+pixi run --locked -e package test-conda
+```
+
+Commit the validated sources and create the release tag. For submission to
+[modular-community](https://github.com/modular/modular-community), copy the
+recipe into a package directory in that repository and replace its local
+`source.path` with `git: https://github.com/ersh04/mojolt.git` and
+`rev: <the full 40-character release commit SHA>`. Preserve the source filter,
+compiler pin, install paths, license, maintainer metadata, and tests. Build and
+test that pinned recipe before opening a pull request. Increment `build.number`
+when rebuilding the same Mojolt version, and reset it to zero for a new version.
+Publication requires an explicitly authorized upstream submission or a
+separately configured upload workflow and channel credentials; none are set up
+by the packaging CI.
+
 ## Message handler example
 
 ```mojo
@@ -68,7 +316,7 @@ The handler receives a complete text or binary message, including messages assem
 To build your own application, save it as `your_app.mojo` and run:
 
 ```sh
-uv run python scripts/build.py
+uv run python scripts/build.py native package
 uv run mojo build -I build your_app.mojo -Xlinker build/transport.o -o build/your_app
 ```
 
@@ -227,32 +475,26 @@ The native transport supports IPv4 and IPv6 on Linux. TLS is not implemented in 
 
 The message handler runs on its owning reactor thread. Long computations, database calls, or other blocking operations delay that worker's other connections. The shutdown deadline bounds network draining after callbacks return; it cannot preempt a blocked callback. Queue commands discarded during stopping are not acknowledged individually. Linux is the supported platform; other operating systems and Python interpreter interop on workers are not validated.
 
-## CI and releases
+## CI and release artifacts
 
-[GitHub Actions](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) builds
-all targets and runs the complete test suite on Ubuntu 24.04 x86_64 for pushes,
-pull requests, and manual runs. The environment uses Python 3.14, Mojo 1.2.0,
-and dependencies from `uv.lock`. All referenced actions use the MIT license and
-are pinned to commit SHAs.
+[Source CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) builds all
+targets and runs the complete test suite with GCC and Clang on Ubuntu 24.04
+x86_64 for pushes and pull requests to `main`, and for manual runs. It uses
+Python 3.14, Mojo 1.2.0, and the dependencies locked by uv.
 
-Successful runs retain a package under the workflow's **Artifacts** for 14 days.
-It contains `build/mojolt.mojoc`, `build/transport.o`, the sources, examples,
-tests, build scripts, and the MIT license. `SHA256SUMS` verifies the archive.
-The precompiled library requires Mojo 1.2.0 on Linux x86_64; examples are
-provided as source and can be built with the included scripts.
+[Pixi packaging CI](https://github.com/ersh04/mojolt/actions/workflows/pixi.yml)
+also runs for version tags. Successful packaging runs retain the tested Conda
+package and diagnostic logs in **Artifacts** for 14 days. This workflow uses
+read-only repository permissions and MIT-licensed actions pinned to commit
+SHAs. Tags trigger validation and artifact creation; external channel uploads
+and GitHub Release creation are separate, explicitly configured operations.
 
-Pushing a tag that exactly matches `v` plus the version in `pyproject.toml`
-creates a GitHub Release after the build and tests pass. For version `0.2.0`:
+After completing the release checks above, tag version `1.2.0` with:
 
 ```sh
-git tag v0.2.0
-git push origin v0.2.0
+git tag v1.2.0
+git push origin v1.2.0
 ```
-
-The release includes the tested package, its checksum, and generated release
-notes. Update the project version and `uv.lock` together before tagging a new
-version. Publication uses the built-in `GITHUB_TOKEN`; no additional secrets
-are required. Only the release job has repository write permission.
 
 ## License
 

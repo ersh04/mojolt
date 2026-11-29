@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 import hashlib
 from pathlib import Path
+import os
 import select
 import socket
 import struct
@@ -17,6 +18,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+BUILD = Path(os.environ.get("MOJOLT_BUILD_DIR", ROOT / "build"))
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 
@@ -88,7 +90,7 @@ class Peer:
 
 @contextmanager
 def running_server(host="127.0.0.1"):
-    process = subprocess.Popen([str(ROOT / "build/server-fixture"), host], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen([str(BUILD / "server-fixture"), host], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         if not select.select([process.stdout], [], [], 10)[0]:
             raise AssertionError("server did not become ready")
@@ -306,7 +308,7 @@ class ServerIntegration(unittest.TestCase):
         self.assertEqual(peer.recv_frame(), (2, b"responsive"))
 
     def test_mojo_client(self):
-        result = subprocess.run([str(ROOT / "build/client-fixture"), f"ws://127.0.0.1:{self.port}?token=test"], capture_output=True, text=True, timeout=5)
+        result = subprocess.run([str(BUILD / "client-fixture"), f"ws://127.0.0.1:{self.port}?token=test"], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("client ok", result.stdout)
 
@@ -362,7 +364,7 @@ class IPv6Integration(unittest.TestCase):
         finally:
             probe.close()
         with running_server("::1") as (_, port):
-            result = subprocess.run([str(ROOT / "build/client-fixture"), f"ws://[::1]:{port}/"], capture_output=True, text=True, timeout=5)
+            result = subprocess.run([str(BUILD / "client-fixture"), f"ws://[::1]:{port}/"], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -395,7 +397,7 @@ class IndependentClientIntegration(unittest.TestCase):
         thread = threading.Thread(target=server, daemon=True)
         thread.start()
         port = listener.getsockname()[1]
-        result = subprocess.run([str(ROOT / "build/client-fixture"), f"ws://127.0.0.1:{port}/"], capture_output=True, text=True, timeout=5)
+        result = subprocess.run([str(BUILD / "client-fixture"), f"ws://127.0.0.1:{port}/"], capture_output=True, text=True, timeout=5)
         thread.join(5)
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
