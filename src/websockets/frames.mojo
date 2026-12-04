@@ -206,13 +206,33 @@ def get_close_code_explanation(code: UInt16) raises -> String:
     return explanation
 
 
-def apply_mask(data: Bytes, mask: Bytes) raises -> Bytes:
-    # Repeat the mask every four bytes without allocating an intermediate buffer
+def _mask_in_place(data: Pointer[mut=True, Byte, _], length: Int, mask: Bytes) raises:
+    # Validate the key before reading it or modifying the input buffer.
     if len(mask) != 4:
         raise Error("A WebSocket mask must contain four bytes")
-    var result = Bytes(capacity=len(data))
-    for i in range(len(data)):
-        result.append(data[i] ^ mask[i % 4])
+    var index = 0
+    if length >= 16:
+        var key = SIMD[DType.uint8, 16](
+            mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3],
+        )
+        # Unaligned access is supported; the final block stays within the buffer.
+        while index <= length - 16:
+            var block = data.unsafe_offset(index)
+            block.unsafe_store(block.unsafe_load[width=16]() ^ key)
+            index += 16
+    while index < length:
+        ref tail = data.unsafe_offset(index)[]
+        tail ^= mask[index & 3]
+        index += 1
+
+
+def apply_mask(data: Bytes, mask: Bytes) raises -> Bytes:
+    # Preserve the public input; internal frame processing masks its owned buffer in place.
+    var result = data.copy()
+    _mask_in_place(result.unsafe_ptr(), len(result), mask)
     return result^
 
 
@@ -312,14 +332,15 @@ struct Frame(Copyable, Equatable, Movable, Writable):
             var encoded = int_as_bytes[DType.uint64, True](UInt64(length))
             output.extend(encoded[:])
 
-        # The client adds a random mask, while the server sends the original payload
+        # Mask the output buffer directly without an intermediate payload copy.
         if mask:
             var key = gen_mask_func()
             if len(key) != 4:
                 raise Error("A WebSocket mask must contain four bytes")
             output.extend(key[:])
-            var masked = apply_mask(self.data, key)
-            output.extend(masked[:])
+            var offset = len(output)
+            output.extend(self.data[:])
+            _mask_in_place(output.unsafe_ptr().unsafe_offset(offset), length, key)
         else:
             output.extend(self.data[:])
         return output^
@@ -374,22 +395,24 @@ struct Frame(Copyable, Equatable, Movable, Writable):
             if not optional_key:
                 stream_ptr[].restore(start)
                 return None
-            key = optional_key.value().copy()
+            key = optional_key.take()
         var payload = stream_ptr[].read_exact(length)
         if not payload:
             stream_ptr[].restore(start)
             return None
-        var data = payload.value().copy()
+        var data = payload.take()
         if mask:
-            data = apply_mask(data, key)
+            _mask_in_place(data.unsafe_ptr(), len(data), key)
         var frame = Frame(
             head1 & 15,
-            data,
+            Bytes(),
             (head1 & 128) != 0,
             (head1 & 64) != 0,
             (head1 & 32) != 0,
             (head1 & 16) != 0,
         )
+        # Transfer the decoded payload without changing the public constructor.
+        frame.data = data^
         frame.check()
         return frame^
 

@@ -476,12 +476,15 @@ interpreter access from worker callbacks is outside this verified contract.
   `./build/example-multithreaded`. Sending the text `shutdown` stops the server.
 - `uv run python scripts/test.py` builds all examples and runs native, Mojo,
   single-reactor, multi-reactor, and independent wire-protocol regressions.
-- `uv run python scripts/benchmark_workers.py --workers 1,2 --clients 16
-  --messages 200 --size 128` compares loopback echo workloads using only the
-  Python standard library. It prints hardware/configuration, throughput, RTT
-  percentiles, connection rate, server CPU usage, and memory. Python client
-  overhead can limit the measured rate; these results do not establish linear
-  scaling or production throughput.
+- `uv run --locked python scripts/benchmark_workers.py --workers 1,2 --clients 16
+  --messages 2000 --scenario all --output build/benchmarks/baseline.json`
+  builds a dedicated benchmark server and measures echo, connection setup,
+  idle resource usage, and slow-reader isolation with warmup and repeated runs.
+  Reports include RTT percentiles, throughput, CPU, RSS, and JSON summaries.
+  External `ws://` and certificate-verified `wss://` echo servers are supported.
+  See the [benchmark guide](benchmarks_test/README.md) for pipeline workloads, TLS,
+  measurement boundaries, and functional checks. Python client overhead can
+  limit the measured rate; results describe the complete test configuration.
 
 ## Current limitations
 

@@ -90,12 +90,18 @@ struct WSConnection(Movable):
         var data = self.protocol.data_to_send()
         if len(data) > self.max_pending_bytes - self.pending():
             raise Error("Outgoing queue limit exceeded")
-        # Compact only when appending; partial writes retain their offset.
-        if self.outgoing_offset > 0:
-            var remaining = Bytes(self.outgoing[self.outgoing_offset:])
-            self.outgoing = remaining^
-            self.outgoing_offset = 0
-        self.outgoing.extend(data[:])
+        # An empty collection leaves partially sent output in place.
+        if len(data) > 0:
+            if self.pending() == 0:
+                self.outgoing = data^
+                self.outgoing_offset = 0
+            else:
+                # Compact only after at least half the buffer has been consumed.
+                if self.outgoing_offset >= self.pending():
+                    var remaining = Bytes(self.outgoing[self.outgoing_offset:])
+                    self.outgoing = remaining^
+                    self.outgoing_offset = 0
+                self.outgoing.extend(data[:])
         if self.protocol.get_state() == CLOSING and self.closing_at == 0:
             self.closing_at = now_ms()
         if self.protocol.get_eof_sent():
@@ -394,6 +400,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
 
     def _loop(mut self, mut poller: Poller) raises:
         var batch = List[Task](capacity=self.task_queue_capacity if self._control else 0)
+        var read_buffer = Bytes(capacity=DEFAULT_BUFFER_SIZE)
         while self.running:
             if self.accept_paused_until > 0 and now_ms() >= self.accept_paused_until:
                 poller.watch(1, self.ln.fd, 0)
@@ -418,7 +425,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 ref client = self.clients[id]
                 try:
                     if flags & (1 | 8192 | 16) != 0:
-                        Self._read(client)
+                        Self._read(client, read_buffer)
                     if not client.conn.is_closed():
                         client.collect()
                         client.flush()
@@ -432,10 +439,10 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 Self._watch(client, poller, id)
                 if stop_requested:
                     self._begin_shutdown(poller)
-            var expired = List[UInt64]()
             var now = now_ms()
-            var alive = List[UInt64]()
-            for id in self.client_ids:
+            var retained = 0
+            for i in range(len(self.client_ids)):
+                var id = self.client_ids[i]
                 ref client = self.clients[id]
                 var timeout = client.conn.is_closed()
                 if self._stopping_deadline > 0:
@@ -447,14 +454,14 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 else:
                     timeout = timeout or now - client.last_activity >= self.idle_timeout_ms
                 if timeout:
-                    expired.append(id)
+                    # Closing the sole descriptor removes it from epoll.
+                    var removed = self.clients.pop(id)
+                    removed.abort()
                 else:
-                    alive.append(id)
-            for id in expired:
-                # Closing the sole descriptor automatically removes it from epoll.
-                var removed = self.clients.pop(id)
-                removed.abort()
-            self.client_ids = alive^
+                    self.client_ids[retained] = id
+                    retained += 1
+            # Compact in place while preserving order and allocated capacity.
+            self.client_ids.resize(retained, fill=UInt64(0))
             if self._stopping_deadline > 0 and not self.client_ids:
                 self.running = False
 
@@ -491,9 +498,8 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 self.clients[id]._server = ServerHandle(group)
 
     @staticmethod
-    def _read(mut client: WSConnection) raises:
+    def _read(mut client: WSConnection, mut buffer: Bytes) raises:
         for _ in range(4):
-            var buffer = Bytes()
             var count = client.conn.try_read(buffer)
             if count == -2:
                 return
@@ -534,7 +540,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                     client.message_opcode = event[Frame].opcode
                 client.message.extend(event[Frame].data[:])
                 if event[Frame].fin:
-                    # Detach the payload before borrowing the connection mutably.
+                    # Detach the payload for the callback, then reuse its allocation.
                     var message = client.message^
                     client.message = Bytes()
                     try:
@@ -545,6 +551,9 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                             fail(client.protocol, 1011, "Handler failed")
                         else:
                             client.close_after_write = True
+                    # Avoid retaining peak allocations after large messages.
+                    if len(message) <= DEFAULT_BUFFER_SIZE:
+                        client.message = message^
                     client.message.clear()
                     if client.protocol.get_state() != OPEN or client.conn.is_closed():
                         client.collect()

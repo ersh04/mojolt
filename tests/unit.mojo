@@ -1,3 +1,4 @@
+from std.base64 import b64encode
 from std.collections import Optional
 from std.memory import Pointer
 from std.sys import argv
@@ -121,6 +122,14 @@ def test_base64_decodes_binary_and_padding() raises:
     assert_equal(bytes_to_str(b64decode[True]("Zm8=")), "fo")
     assert_equal(bytes_to_str(b64decode[True]("Zm9v")), "foo")
     assert_equal(len(b64decode[True]("")), 0)
+
+
+def test_base64_decodes_all_octets_and_padding_lengths() raises:
+    for size in [0, 1, 2, 3, 255, 256, 257]:
+        var payload = Bytes(length=size, fill=0)
+        for i in range(size):
+            payload[i] = Byte(i & 255)
+        assert_equal(b64decode[True](b64encode(payload)), payload)
 
 
 def test_base64_rejects_malformed_input() raises:
@@ -310,6 +319,42 @@ def test_mask_matches_rfc_vector() raises:
     var expected: Bytes = [0x7F, 0x9F, 0x4D, 0x51, 0x58]
     assert_equal(apply_mask(str_to_bytes("Hello"), fixed_mask()), expected)
     assert_equal(bytes_to_str(apply_mask(expected, fixed_mask())), "Hello")
+
+
+def test_mask_vector_boundaries_and_input_ownership() raises:
+    var key = fixed_mask()
+    for size in range(80):
+        var payload = Bytes(length=size, fill=0)
+        var expected = Bytes(length=size, fill=0)
+        for i in range(size):
+            payload[i] = Byte((i * 73 + 19) & 255)
+            expected[i] = payload[i] ^ key[i & 3]
+        var original = payload.copy()
+        var masked = apply_mask(payload, key)
+        assert_equal(masked, expected)
+        assert_equal(payload, original)
+        assert_equal(apply_mask(masked, key), payload)
+        assert_equal(key, fixed_mask())
+
+
+def test_masked_frame_boundaries_and_input_ownership() raises:
+    var key = fixed_mask()
+    for size in [0, 1, 15, 16, 17, 31, 32, 33, 125, 126, 127, 65535, 65536, 65537]:
+        var payload = Bytes(length=size, fill=0)
+        for i in range(size):
+            payload[i] = Byte((i * 73 + 19) & 255)
+        var frame = Frame(OpCode.OP_BINARY, payload)
+        var wire = frame.serialize[fixed_mask](mask=True)
+        var offset = 6 if size < 126 else 8 if size < 65536 else 14
+        assert_equal(len(wire), offset + size)
+        for i in range(size):
+            assert_equal(wire[offset + i], payload[i] ^ key[i & 3])
+        assert_equal(frame.data, payload)
+        var original_wire = wire.copy()
+        var parsed = parse_wire(wire, masked=True)
+        assert_true(Bool(parsed))
+        assert_equal(parsed.value().data, payload)
+        assert_equal(wire, original_wire)
 
 
 def test_mask_rejects_wrong_key_length() raises:
@@ -546,6 +591,7 @@ def main() raises:
             "test_base64_rejects_malformed_input",
             test_base64_rejects_malformed_input,
         ),
+        ("test_base64_decodes_all_octets_and_padding_lengths", test_base64_decodes_all_octets_and_padding_lengths),
         ("test_sha1_known_vectors", test_sha1_known_vectors),
         ("test_sha1_incremental_updates", test_sha1_incremental_updates),
         ("test_handshake_rfc_accept_key", test_handshake_rfc_accept_key),
@@ -593,6 +639,8 @@ def main() raises:
             test_headers_equality_is_symmetric,
         ),
         ("test_mask_matches_rfc_vector", test_mask_matches_rfc_vector),
+        ("test_mask_vector_boundaries_and_input_ownership", test_mask_vector_boundaries_and_input_ownership),
+        ("test_masked_frame_boundaries_and_input_ownership", test_masked_frame_boundaries_and_input_ownership),
         (
             "test_mask_rejects_wrong_key_length",
             test_mask_rejects_wrong_key_length,
