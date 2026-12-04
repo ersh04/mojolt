@@ -58,6 +58,9 @@ Desktop.ini
 # Documentation test
 /docs_test
 
+# Benchmarks test 
+/benchmarks_test
+
 # IDE settings
 /.vscode
 

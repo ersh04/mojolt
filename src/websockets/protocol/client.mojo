@@ -183,8 +183,8 @@ struct ClientProtocol(Copyable, Movable, Protocol):
         self.state = state
 
     def write_data(mut self, data: Bytes) -> None:
-        """Write data to the protocol."""
-        self.writes += data.copy()
+        """Append bytes to the protocol output buffer."""
+        self.writes.extend(data[:])
 
     def events_received(mut self) -> List[Event]:
         """

@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def build_channel(channel, build_dir):
-    """Собирает пакет с новым номером и обновляет индекс локального канала."""
+    """Build a package with a new build number and refresh the local channel index."""
     subprocess.run([
         "rattler-build", "publish", str(ROOT / "recipe/recipe.yaml"),
         "--to", channel.resolve().as_uri(),
@@ -18,7 +18,7 @@ def build_channel(channel, build_dir):
 
 
 def main():
-    """Читает пути канала и промежуточных файлов из аргументов команды."""
+    """Read channel and intermediate-file paths from command arguments."""
     parser = argparse.ArgumentParser(description="Build and index a local Conda channel")
     parser.add_argument("--channel", type=Path, default=ROOT / "output")
     parser.add_argument("--build-dir", type=Path, default=ROOT / "build/conda-channel")

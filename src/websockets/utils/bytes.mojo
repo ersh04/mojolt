@@ -205,10 +205,7 @@ def decode_base64[validate: Bool = False](encoded: String) raises -> Bytes:
     var data = encoded.as_bytes()
     if len(data) % 4 != 0:
         raise Error("Invalid base64 length")
-    var result = Bytes()
-    var alphabet = String(
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-    )
+    var result = Bytes(capacity=len(data) // 4 * 3)
     var padding = False
     var padding_count = 0
     var accumulator = UInt32(0)
@@ -222,11 +219,19 @@ def decode_base64[validate: Bool = False](encoded: String) raises -> Bytes:
             continue
         if padding:
             raise Error("Invalid base64 padding")
+        # Decode the character directly instead of searching the alphabet.
+        var value = Int(data[i])
         var digit = -1
-        for j in range(64):
-            if data[i] == alphabet.as_bytes()[j]:
-                digit = j
-                break
+        if 65 <= value <= 90:
+            digit = value - 65
+        elif 97 <= value <= 122:
+            digit = value - 71
+        elif 48 <= value <= 57:
+            digit = value + 4
+        elif value == 43:
+            digit = 62
+        elif value == 47:
+            digit = 63
         if digit < 0:
             raise Error("Invalid base64 character")
         accumulator = (accumulator << 6) | UInt32(digit)
