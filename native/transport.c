@@ -130,6 +130,11 @@ int ws_epoll_watch(int epfd, int operation, int fd, uint64_t id, int writing) {
     struct epoll_event event = {.events=EPOLLIN | EPOLLRDHUP | (writing ? EPOLLOUT : 0), .data.u64=id};
     return epoll_ctl(epfd, operation, fd, operation == EPOLL_CTL_DEL ? NULL : &event);
 }
+/* TLS writes may need read readiness, and TLS reads may need write readiness. */
+int ws_epoll_watch_mask(int epfd, int operation, int fd, uint64_t id, uint32_t mask) {
+    struct epoll_event event = {.events=(mask & (EPOLLIN | EPOLLOUT)) | EPOLLRDHUP, .data.u64=id};
+    return epoll_ctl(epfd, operation, fd, operation == EPOLL_CTL_DEL ? NULL : &event);
+}
 /* Translate packed epoll_event structures into simple scalar arrays for Mojo.
  * The fixed stack array bounds allocation even during a large event burst.
  */
