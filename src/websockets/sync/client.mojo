@@ -11,6 +11,7 @@ from mojolt.websockets.protocol import OPEN, CONNECTING, CLOSED
 from mojolt.websockets.protocol.base import receive_data, receive_eof, send_binary, send_continuation, send_text, send_close, send_ping
 from mojolt.websockets.protocol.client import ClientProtocol
 from mojolt.websockets.transport import Transport, now_ms
+from mojolt.websockets.tls import TLSClientConfig, TLSContext
 from mojolt.websockets.utils.bytes import str_to_bytes
 from mojolt.websockets.utils.uri import URI
 
@@ -22,15 +23,19 @@ struct Client(Movable):
     var timeout_ms: Int
     var close_timeout_ms: Int
     var last_message_opcode: Int
+    var tls: Optional[TLSClientConfig]
+    var tls_handshake_timeout_ms: Int
 
-    def __init__(out self, uri: String, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, timeout_ms: Int = 30000, close_timeout_ms: Int = 5000, origin: Optional[String] = None) raises:
-        if max_size < 1 or timeout_ms < 1 or close_timeout_ms < 1:
+    def __init__(out self, uri: String, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, timeout_ms: Int = 30000, close_timeout_ms: Int = 5000, origin: Optional[String] = None, *, tls: Optional[TLSClientConfig] = None, tls_handshake_timeout_ms: Int = 10000) raises:
+        if max_size < 1 or timeout_ms < 1 or close_timeout_ms < 1 or tls_handshake_timeout_ms < 1:
             raise Error("Invalid client limits")
         self.uri = URI.parse(uri)
         if self.uri.scheme != "ws" and self.uri.scheme != "wss":
             raise Error("Expected a ws:// or wss:// URI")
-        if self.uri.is_wss():
-            raise Error("wss requires a TLS transport; use a TLS reverse proxy")
+        if tls and not self.uri.is_wss():
+            raise Error("TLS configuration requires a wss:// URI")
+        self.tls = tls.copy()
+        self.tls_handshake_timeout_ms = tls_handshake_timeout_ms
         self.protocol = ClientProtocol(self.uri.copy(), origin=origin, max_size=max_size)
         self.conn = Transport()
         self.timeout_ms = timeout_ms
@@ -39,11 +44,20 @@ struct Client(Movable):
 
     def __enter__(mut self) raises -> ClientSession[origin_of(self)]:
         try:
+            var deadline = now_ms() + self.timeout_ms
             self.conn.connect(self.uri.get_hostname(), self.uri.get_port(), self.timeout_ms)
+            if now_ms() >= deadline:
+                raise Error("Connection timeout")
+            if self.uri.is_wss():
+                var config = self.tls.value().copy() if self.tls else TLSClientConfig()
+                var context = TLSContext.client(config)
+                self.conn.start_tls(context, self.uri.get_hostname())
+                self.conn.handshake(min(deadline, now_ms() + self.tls_handshake_timeout_ms))
             var request = self.protocol.connect()
             self.protocol.send_request(request)
-            _ = self.conn.write(self.protocol.data_to_send(), self.timeout_ms)
-            var deadline = now_ms() + self.timeout_ms
+            if now_ms() >= deadline:
+                raise Error("Opening timeout")
+            _ = self.conn.write(self.protocol.data_to_send(), max(1, deadline - now_ms()))
             while self.protocol.get_state() == CONNECTING:
                 var buffer = Bytes()
                 if self.conn.read(buffer, max(1, deadline - now_ms())) == 0:
@@ -53,6 +67,8 @@ struct Client(Movable):
                     raise Error("Handshake timeout")
                 if self.protocol.get_handshake_exc():
                     raise self.protocol.get_handshake_exc().value()
+            if now_ms() >= deadline:
+                raise Error("Opening timeout")
         except error:
             self.abort()
             raise error
@@ -102,7 +118,10 @@ struct Client(Movable):
                         complete = event[Frame].fin
                     elif event[Frame].opcode == OpCode.OP_CLOSE:
                         self._flush()
-                        self.conn.close()
+                        try:
+                            self.conn.finish(now_ms() + self.close_timeout_ms)
+                        finally:
+                            self.conn.close()
                         self.protocol.set_state(CLOSED)
                         raise Error("EOF: WebSocket closed")
             # Ping and Close replies are generated even when no data is returned.
@@ -150,6 +169,8 @@ struct Client(Movable):
                 _ = self.conn.write(self.protocol.data_to_send(), max(1, deadline-now_ms()))
                 if now_ms() >= deadline:
                     break
+            if self.conn.has_tls() and now_ms() < deadline:
+                self.conn.finish(deadline)
         finally:
             # Closing is bounded even if the peer never answers our Close frame.
             self.conn.close()

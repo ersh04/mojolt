@@ -1,5 +1,6 @@
-"""Build native, Mojo, test, and example artifacts with configurable toolchains."""
+"""Сборка нативного моста, пакета Mojo, тестов и примеров с настраиваемыми инструментами."""
 import argparse
+import json
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -10,23 +11,27 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 MOJO_VERSION = "1.2.0"
-NATIVE_SOURCES = ("transport", "threading", "control")
+NATIVE_SOURCES = ("transport", "threading", "control", "tls")
 TARGETS = {
     "benchmark-server": "benchmarks_test/echo.mojo",
     "unit": "tests/unit.mojo", "protocol": "tests/protocol.mojo",
     "libc": "tests/libc.mojo", "thread-interop": "tests/thread_interop.mojo",
     "worker-fixture": "tests/worker_fixture.mojo", "workers": "tests/workers.mojo",
+    "tls-server-fixture": "tests/tls_server_fixture.mojo",
+    "tls-client-fixture": "tests/tls_client_fixture.mojo",
     "server-fixture": "tests/server_fixture.mojo",
     "client-fixture": "tests/client_fixture.mojo", "echo": "src/main.mojo",
     "example-client": "examples/client.mojo",
     "example-multithreaded": "examples/multithreaded_server.mojo",
+    "example-tls-server": "examples/tls_server.mojo",
+    "example-tls-client": "examples/tls_client.mojo",
 }
-EXAMPLES = ("echo", "example-client", "example-multithreaded")
+EXAMPLES = ("echo", "example-client", "example-multithreaded", "example-tls-server", "example-tls-client")
 TEST_TARGETS = tuple(name for name in TARGETS if name not in EXAMPLES and name != "benchmark-server")
 
 
 def run(command):
-    """Show compiler diagnostics and stop before using incomplete artifacts."""
+    """Вывести диагностику компилятора и остановиться при неполной сборке."""
     result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True)
     if result.stdout:
         print(result.stdout, end="")
@@ -36,7 +41,7 @@ def run(command):
 
 
 def command(value):
-    """Split a configured tool command without interpreting shell expressions."""
+    """Разбить команду инструмента на аргументы без интерпретации выражений оболочки."""
     parts = [value] if Path(value).is_file() else shlex.split(value)
     executable = shutil.which(parts[0]) if parts else None
     if not executable:
@@ -46,7 +51,7 @@ def command(value):
 
 
 def mojo_command(configured=None):
-    """Prefer an explicit compiler, then the active Conda environment and uv."""
+    """Выбрать заданный компилятор, затем активное окружение Conda и окружение uv."""
     if configured:
         result = command(configured)
     else:
@@ -62,7 +67,7 @@ def mojo_command(configured=None):
 
 
 def linker_arguments(flags):
-    """Translate linker flags and conventional -Wl lists into Mojo arguments."""
+    """Преобразовать флаги линкера и списки -Wl в аргументы Mojo."""
     result = []
     for flag in shlex.split(flags):
         values = flag[4:].split(",") if flag.startswith("-Wl,") else [flag]
@@ -83,31 +88,34 @@ class BuildConfig:
     mojo_flags: str
     precompile_flags: str
     shared: bool = False
+    tls: str = "off"
 
 
 def build_native(config):
-    """Produce the existing relocatable object and an equivalent static archive."""
+    """Собрать перемещаемый объект и эквивалентный статический архив."""
     cc = command(config.cc)
     objects = []
+    tls_flags = ["-DMOJOLT_TLS_OPENSSL"] if config.tls == "openssl" else []
     for name in NATIVE_SOURCES:
         output = config.output / f"{name}-native.o"
         run([*cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-pedantic", "-pthread",
-             *shlex.split(config.cppflags), *shlex.split(config.cflags), "-fPIC", "-c",
+             *shlex.split(config.cppflags), *shlex.split(config.cflags), *tls_flags, "-fPIC", "-c",
              str(ROOT / "native" / f"{name}.c"), "-o", str(output)])
         objects.append(str(output))
     bridge = config.output / "transport.o"
-    # Final-link flags do not apply to a relocatable link, which has no entry point.
+    # Флаги конечной линковки не применяются к перемещаемому объекту без точки входа.
     run([*cc, "-r", *objects, "-o", str(bridge)])
     archive = config.output / "libmojolt_native.a"
     archive.unlink(missing_ok=True)
     run([*command(config.ar), "rcs", str(archive), str(bridge)])
+    (config.output / "native-link.json").write_text(json.dumps({"tls": config.tls, "libraries": ["ssl", "crypto"] if config.tls == "openssl" else []}) + "\n")
     if config.shared:
-        run([*cc, "-shared", "-pthread", str(bridge), *shlex.split(config.ldflags),
+        run([*cc, "-shared", "-pthread", str(bridge), *shlex.split(config.ldflags), *(["-lssl", "-lcrypto"] if config.tls == "openssl" else []),
              "-o", str(config.output / "libmojolt_native.so")])
 
 
 def package_source(output):
-    """Present src/websockets as mojolt without including executable sources."""
+    """Представить src/websockets как пакет mojolt без исходников исполняемых программ."""
     source_root = output / "source"
     package = source_root / "mojolt"
     package.mkdir(parents=True, exist_ok=True)
@@ -124,17 +132,17 @@ def package_source(output):
 
 
 def build_package(config, mojo):
-    """Precompile only the library; native code is linked by the application."""
+    """Предкомпилировать библиотеку; нативный код подключается при линковке приложения."""
     source_root, package = package_source(config.output)
     run([*mojo, "precompile", *shlex.split(config.precompile_flags), "-I", str(source_root),
          str(package), "-o", str(config.output / "mojolt.mojoc")])
 
 
 def build_executable(config, mojo, target):
-    """Compile one application against the package and native object."""
+    """Скомпилировать приложение с пакетом и нативным объектом."""
     run([*mojo, "build", *shlex.split(config.mojo_flags), "-I", str(config.output),
          str(ROOT / TARGETS[target]), "-Xlinker", str(config.output / "transport.o"),
-         *linker_arguments(config.ldflags), "-o", str(config.output / target)])
+         *linker_arguments(config.ldflags), *linker_arguments("-lssl -lcrypto" if config.tls == "openssl" else ""), "-o", str(config.output / target)])
     print(f"Built {target}", flush=True)
 
 
@@ -148,6 +156,7 @@ def arguments():
         ("mojo-flags", "MOJOFLAGS", ""), ("precompile-flags", "MOJO_PRECOMPILE_FLAGS", ""),
     ):
         parser.add_argument(f"--{name}", default=os.environ.get(variable, default))
+    parser.add_argument("--tls", choices=("off", "openssl"), default=os.environ.get("MOJOLT_TLS", "off"))
     parser.add_argument("--shared", action="store_true", help="Also build a shared native library for explicit linking")
     return parser.parse_args()
 
@@ -157,7 +166,7 @@ def main():
     output = Path(args.build_dir).resolve()
     output.mkdir(parents=True, exist_ok=True)
     config = BuildConfig(output, args.cc, args.ar, args.cppflags, args.cflags, args.ldflags,
-                         args.mojo, args.mojo_flags, args.precompile_flags, args.shared)
+                         args.mojo, args.mojo_flags, args.precompile_flags, args.shared, args.tls)
     requested = args.targets or ["all"]
     executables = []
     for target in requested:
