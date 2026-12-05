@@ -10,7 +10,7 @@ EOF is tracked by a flag rather than an ambiguous empty-byte sentinel.
 # https://github.com/msaelices/mojo-websockets/blob/main/LICENSE
 from std.collections import Optional
 
-from mojolt.websockets.aliases import Bytes, DEFAULT_MAX_REQUEST_BODY_SIZE
+from mojolt.websockets.aliases import Bytes, DEFAULT_MAX_REQUEST_BODY_SIZE, DEFAULT_BUFFER_SIZE
 from mojolt.websockets.http import HTTPRequest, HTTPResponse, validate_http_head
 from mojolt.websockets.frames import (
     Close,
@@ -58,11 +58,18 @@ def receive_data[
         var frame = parse_frame[gen_mask_func=gen_mask_func](protocol)
         if not frame:
             break
-    # Remove processed bytes while preserving an incomplete frame for the next read
+    # Retain empty-buffer capacity and move any incomplete frame to the front.
     var reader_ptr = protocol.get_reader_ptr()
     if reader_ptr[].offset > 0:
-        var remaining = Bytes(reader_ptr[].buffer[reader_ptr[].offset :])
-        reader_ptr[].buffer = remaining^
+        if reader_ptr[].offset == len(reader_ptr[].buffer):
+            # Reuse normal read buffers while releasing large-frame allocations.
+            if reader_ptr[].buffer.capacity() <= 2 * DEFAULT_BUFFER_SIZE:
+                reader_ptr[].buffer.clear()
+            else:
+                reader_ptr[].buffer = Bytes(capacity=DEFAULT_BUFFER_SIZE)
+        else:
+            var remaining = Bytes(reader_ptr[].buffer[reader_ptr[].offset :])
+            reader_ptr[].buffer = remaining^
         reader_ptr[].offset = 0
 
 
@@ -222,7 +229,7 @@ def parse_buffer[
                 protocol, optional_frame.value()
             )
             protocol.add_event(optional_frame.value().copy())
-        return optional_frame.copy()
+        return optional_frame^
     except error:
         # A short fixed reason always fits in a control frame.
         var code = CloseCode.CLOSE_CODE_PROTOCOL_ERROR

@@ -1,0 +1,80 @@
+name: Pixi packaging
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pixi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Conda package / Linux x86_64 / Mojo 1.2.0
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PYTHONUNBUFFERED: "1"
+      PIXI_NO_CONFIG: "true"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install verified Pixi 0.84.2
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/prefix-dev/pixi/releases/download/v0.84.2/pixi-x86_64-unknown-linux-musl.tar.gz \
+            --output "$RUNNER_TEMP/pixi.tar.gz"
+          echo "6d2a576bde0a7b26533a068fec0aea6e4ee21c36668efc1dc73fce90110906ae  $RUNNER_TEMP/pixi.tar.gz" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/pixi-bin"
+          tar -xzf "$RUNNER_TEMP/pixi.tar.gz" -C "$RUNNER_TEMP/pixi-bin" pixi
+          echo "$RUNNER_TEMP/pixi-bin" >> "$GITHUB_PATH"
+
+      - name: Install locked build tools
+        run: |
+          pixi --version
+          pixi install --locked -e package
+
+      - name: Build and test the Conda package
+        run: pixi run --locked -e package build-conda 2>&1 | tee "$RUNNER_TEMP/conda-build.log"
+
+      - name: Run source regression suite with Mojo 1.2.0
+        run: pixi run --locked test 2>&1 | tee "$RUNNER_TEMP/pixi-tests.log"
+
+      - name: Install and test from the local channel in an external workspace
+        run: |
+          pixi run --locked -e package test-conda \
+            --workspace "$RUNNER_TEMP/mojolt-consumer" 2>&1 | tee "$RUNNER_TEMP/installed-tests.log"
+
+      - name: Upload tested Conda package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mojolt-conda-linux-64
+          path: output/linux-64/mojolt-*.conda
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+      - name: Upload build and test diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: mojolt-conda-logs
+          path: |
+            ${{ runner.temp }}/conda-build.log
+            ${{ runner.temp }}/pixi-tests.log
+            ${{ runner.temp }}/installed-tests.log
+          if-no-files-found: ignore
+          retention-days: 14

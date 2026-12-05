@@ -1,6 +1,7 @@
 """Run each compiled Mojo regression as an independent unittest case."""
 import os
 from pathlib import Path
+import os
 import re
 import subprocess
 import unittest

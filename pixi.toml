@@ -1,0 +1,49 @@
+[workspace]
+name = "mojolt"
+version = "1.2.0"
+description = "WebSocket client and epoll server for Mojo 1.2.0"
+channels = ["https://conda.modular.com/max", "https://prefix.dev/conda-forge"]
+platforms = [{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34" }]
+preview = ["pixi-build"]
+requires-pixi = "==0.84.2"
+license = "MIT"
+license-file = "LICENSE"
+homepage = "https://github.com/ersh04/mojolt"
+repository = "https://github.com/ersh04/mojolt"
+
+[package]
+name = "mojolt"
+version = "1.2.0"
+
+[package.build.backend]
+name = "pixi-build-rattler-build"
+version = "==0.4.8"
+channels = ["https://prefix.dev/conda-forge"]
+
+[package.build.config]
+recipe = "recipe/recipe.yaml"
+
+[dependencies]
+mojo-compiler = "==1.2.0"
+python = ">=3.14,<3.15"
+
+[feature.package.dependencies]
+rattler-build = "==0.81.0"
+
+[environments]
+package = { features = ["package"], solve-group = "default" }
+default = { solve-group = "default" }
+
+[tasks]
+check-versions = "python scripts/install_conda.py --check"
+build-native = "python scripts/build.py native"
+build-package = "python scripts/build.py package"
+build-examples = "python scripts/build.py examples"
+build = "python scripts/build.py"
+test = "python scripts/test.py"
+test-unit = "python scripts/test.py --suite unit"
+test-integration = "python scripts/test.py --suite integration"
+
+[feature.package.tasks]
+build-conda = { cmd = "python scripts/build_conda.py", depends-on = ["check-versions"] }
+test-conda = "python scripts/test_conda.py --channel output"

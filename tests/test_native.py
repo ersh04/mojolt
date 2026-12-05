@@ -1,5 +1,6 @@
 """Compile native platform boundaries with strict C11 diagnostics."""
 import os
+import shlex
 from pathlib import Path
 import subprocess
 import tempfile
@@ -14,8 +15,10 @@ class NativeThreadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="mojolt-native-") as directory:
             target = str(Path(directory) / "native-test")
             subprocess.run([
-                os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra",
-                "-Werror", "-pedantic", "-pthread", "-I", str(ROOT / "native"),
+                *shlex.split(os.environ.get("CC", "cc")), "-std=c11", "-Wall", "-Wextra",
+                "-Werror", "-pedantic", "-pthread",
+                *shlex.split(os.environ.get("CPPFLAGS", "")),
+                *shlex.split(os.environ.get("CFLAGS", "")), "-I", str(ROOT / "native"),
                 str(ROOT / "tests/native_threading.c"),
                 str(ROOT / "native/threading.c"), str(ROOT / "native/control.c"),
                 "-o", target,

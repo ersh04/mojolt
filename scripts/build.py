@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MOJO_VERSION = "1.2.0"
 NATIVE_SOURCES = ("transport", "threading", "control", "tls")
 TARGETS = {
+    "benchmark-server": "benchmarks_test/echo.mojo",
     "unit": "tests/unit.mojo", "protocol": "tests/protocol.mojo",
     "libc": "tests/libc.mojo", "thread-interop": "tests/thread_interop.mojo",
     "worker-fixture": "tests/worker_fixture.mojo", "workers": "tests/workers.mojo",
@@ -26,7 +27,7 @@ TARGETS = {
     "example-tls-client": "examples/tls_client.mojo",
 }
 EXAMPLES = ("echo", "example-client", "example-multithreaded", "example-tls-server", "example-tls-client")
-TEST_TARGETS = tuple(name for name in TARGETS if name not in EXAMPLES)
+TEST_TARGETS = tuple(name for name in TARGETS if name not in EXAMPLES and name != "benchmark-server")
 
 
 def run(command):
@@ -170,7 +171,7 @@ def main():
     executables = []
     for target in requested:
         if target == "all":
-            executables.extend(TARGETS)
+            executables.extend(name for name in TARGETS if name != "benchmark-server")
         elif target == "examples":
             executables.extend(EXAMPLES)
         elif target == "test-binaries":

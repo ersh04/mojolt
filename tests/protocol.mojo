@@ -11,6 +11,8 @@ from mojolt.websockets.protocol.base import receive_data, receive_eof, send_text
 from mojolt.websockets.protocol.client import ClientProtocol
 from mojolt.websockets.protocol.server import ServerProtocol
 from mojolt.websockets.streams import StreamReader
+from mojolt.websockets.sync.server import WSConnection
+from mojolt.websockets.transport import Transport
 from mojolt.websockets.utils.bytes import str_to_bytes, bytes_to_str, b64decode
 from mojolt.websockets.utils.uri import URI
 from mojolt.websockets.utils.utf8 import UTF8Validator
@@ -297,10 +299,118 @@ def test_http_chunk_rejects_invalid_size_and_delimiter() raises:
             failed = True
         assert_true(failed)
 
+def test_utf8_ascii_blocks_respect_multibyte_boundaries() raises:
+    for prefix in range(32):
+        var data = str_to_bytes("a" * prefix + "Я🌍" + "z" * 40)
+        for split in range(len(data) + 1):
+            var validator = UTF8Validator()
+            validator.feed(Bytes(data[:split]), False)
+            validator.feed(Bytes(data[split:]), True)
+            assert_equal(validator.remaining, 0)
+        for value in [255, 194]:
+            var invalid = str_to_bytes("a" * prefix)
+            invalid.append(Byte(value))
+            invalid.extend(str_to_bytes("z" * 40)[:])
+            var validator = UTF8Validator()
+            var failed = False
+            try:
+                validator.feed(invalid, True)
+            except:
+                failed = True
+            assert_true(failed)
+
+
+def test_receive_retains_partial_frame_after_complete_frames() raises:
+    var protocol = open_server()
+    var first = Frame(2, str_to_bytes("first")).serialize(mask=True)
+    var second = Frame(2, str_to_bytes("second")).serialize(mask=True)
+    for split in range(1, len(second)):
+        var combined = first.copy()
+        combined.extend(second[:split])
+        receive_data(protocol, combined)
+        var events = protocol.events_received()
+        assert_equal(len(events), 1)
+        assert_equal(bytes_to_str(events[0][Frame].data), "first")
+        assert_equal(protocol.reader.offset, 0)
+        assert_equal(protocol.reader.buffer, Bytes(second[:split]))
+        receive_data(protocol, Bytes(second[split:]))
+        events = protocol.events_received()
+        assert_equal(len(events), 1)
+        assert_equal(bytes_to_str(events[0][Frame].data), "second")
+        assert_equal(len(protocol.reader.buffer), 0)
+        assert_equal(protocol.reader.offset, 0)
+        assert_false(Bool(protocol.get_parser_exc()))
+
+
+def test_write_buffers_preserve_borrowed_input() raises:
+    var server = open_server()
+    var client = ClientProtocol(URI.parse("ws://localhost/"))
+    var data = str_to_bytes("first")
+    server.write_data(data)
+    client.write_data(data)
+    data[0] = Byte(88)
+    server.write_data(str_to_bytes("second"))
+    client.write_data(str_to_bytes("second"))
+    assert_equal(bytes_to_str(server.data_to_send()), "firstsecond")
+    assert_equal(bytes_to_str(client.data_to_send()), "firstsecond")
+    assert_equal(len(server.data_to_send()), 0)
+    assert_equal(len(client.data_to_send()), 0)
+
+
+def test_collect_preserves_partial_output_and_eof() raises:
+    var connection = WSConnection(Transport(), open_server(), max_pending_bytes=256)
+    connection.protocol.write_data(str_to_bytes("abcdef"))
+    connection.collect()
+    connection.outgoing_offset += 2
+    connection.collect()
+    assert_equal(connection.pending(), 4)
+    connection.protocol.write_data(str_to_bytes("gh"))
+    connection.collect()
+    assert_equal(bytes_to_str(Bytes(connection.outgoing[connection.outgoing_offset:])), "cdefgh")
+    connection.outgoing_offset += 4
+    connection.protocol.write_data(str_to_bytes("ijk"))
+    connection.collect()
+    assert_equal(bytes_to_str(Bytes(connection.outgoing[connection.outgoing_offset:])), "ghijk")
+    connection.outgoing_offset = len(connection.outgoing)
+    connection.protocol.write_data(str_to_bytes("last"))
+    connection.collect()
+    assert_equal(bytes_to_str(Bytes(connection.outgoing[connection.outgoing_offset:])), "last")
+    connection.protocol.set_eof_sent(True)
+    connection.collect()
+    assert_true(connection.close_after_write)
+    assert_equal(connection.pending(), 4)
+
+
+def test_collect_limit_counts_only_unsent_bytes() raises:
+    var connection = WSConnection(Transport(), open_server(), max_pending_bytes=256)
+    connection.protocol.write_data(Bytes(length=256, fill=17))
+    connection.collect()
+    connection.outgoing_offset = 200
+    connection.protocol.write_data(Bytes(length=200, fill=42))
+    connection.collect()
+    assert_equal(connection.pending(), 256)
+    var pending = Bytes(connection.outgoing[connection.outgoing_offset:])
+    assert_equal(Bytes(pending[:56]), Bytes(length=56, fill=17))
+    assert_equal(Bytes(pending[56:]), Bytes(length=200, fill=42))
+    connection.protocol.write_data(Bytes(length=1, fill=99))
+    var failed = False
+    try:
+        connection.collect()
+    except:
+        failed = True
+    assert_true(failed)
+    assert_equal(Bytes(connection.outgoing[connection.outgoing_offset:]), pending)
+
+
 comptime TestCase = def() raises thin -> None
 
 def main() raises:
     var cases: List[Tuple[String, TestCase]] = [
+        ("test_utf8_ascii_blocks_respect_multibyte_boundaries", test_utf8_ascii_blocks_respect_multibyte_boundaries),
+        ("test_receive_retains_partial_frame_after_complete_frames", test_receive_retains_partial_frame_after_complete_frames),
+        ("test_write_buffers_preserve_borrowed_input", test_write_buffers_preserve_borrowed_input),
+        ("test_collect_preserves_partial_output_and_eof", test_collect_preserves_partial_output_and_eof),
+        ("test_collect_limit_counts_only_unsent_bytes", test_collect_limit_counts_only_unsent_bytes),
         ("test_fragmented_utf8_state", test_fragmented_utf8_state),
         ("test_invalid_utf8_close_code", test_invalid_utf8_close_code),
         ("test_fragmented_limit_close_code", test_fragmented_limit_close_code),

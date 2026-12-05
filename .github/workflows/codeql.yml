@@ -1,0 +1,55 @@
+name: CodeQL
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    # Run a weekly scan on Monday at 04:00 UTC.
+    - cron: '0 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  security-events: write
+
+concurrency:
+  group: codeql-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: Analyze native C code
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+
+      - name: Compile the native bridge
+        shell: bash
+        # Match the C compilation flags and source files in scripts/build.py.
+        # Mojo is not a supported CodeQL language, so installing its SDK
+        # is unnecessary for this native-only analysis.
+        run: |
+          mkdir -p build
+          for name in transport threading control; do
+            gcc -std=c11 -Wall -Wextra -Werror -pedantic -pthread -fPIC \
+              -c "native/${name}.c" -o "build/${name}-native.o"
+          done
+          gcc -r build/transport-native.o build/threading-native.o \
+            build/control-native.o -o build/transport.o
+
+      - name: Perform CodeQL analysis
+        uses: github/codeql-action/analyze@v4
+        with:
+          category: '/language:c-cpp'

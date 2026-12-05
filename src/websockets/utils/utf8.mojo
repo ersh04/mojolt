@@ -19,7 +19,15 @@ struct UTF8Validator(Copyable, Movable):
         self.high = 191
 
     def feed(mut self, data: Bytes, final: Bool) raises:
-        for byte in data:
+        var index = 0
+        # Skip complete leading ASCII blocks, then use the general decoding path.
+        if self.remaining == 0:
+            while index <= len(data) - 16:
+                var block = data.unsafe_ptr().unsafe_offset(index).unsafe_load[width=16]()
+                if (block & SIMD[DType.uint8, 16](128)).reduce_or() != 0:
+                    break
+                index += 16
+        for byte in data[index:]:
             var value = Int(byte)
             if self.remaining > 0:
                 if value < self.low or value > self.high:
