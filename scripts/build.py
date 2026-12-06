@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MOJO_VERSION = "1.2.0"
 NATIVE_SOURCES = ("transport", "threading", "control", "tls")
 TARGETS = {
-    "benchmark-server": "benchmarks_test/echo.mojo",
+    "benchmark-server": "scripts/benchmark_ws_server.mojo",
     "unit": "tests/unit.mojo", "protocol": "tests/protocol.mojo",
     "libc": "tests/libc.mojo", "thread-interop": "tests/thread_interop.mojo",
     "worker-fixture": "tests/worker_fixture.mojo", "workers": "tests/workers.mojo",

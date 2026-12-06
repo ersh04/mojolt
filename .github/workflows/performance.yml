@@ -1,0 +1,135 @@
+name: WebSocket performance
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'scripts/build.py'
+      - 'scripts/benchmark_ws*'
+      - 'scripts/test_benchmark_ws.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/performance.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src/**'
+      - 'native/**'
+      - 'scripts/build.py'
+      - 'scripts/benchmark_ws*'
+      - 'scripts/test_benchmark_ws.py'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - '.github/workflows/performance.yml'
+  workflow_dispatch:
+    inputs:
+      duration:
+        description: Measurement seconds per run (1–60)
+        default: '30'
+        required: true
+        type: string
+      repeats:
+        description: Repetitions per workload (1–5)
+        default: '3'
+        required: true
+        type: string
+      payload:
+        description: Binary payload in bytes (1–65535)
+        default: '64'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  websocket:
+    name: Binary echo / tcpkali2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      PYTHONUNBUFFERED: '1'
+      CC: gcc
+      CFLAGS: '-O3 -DNDEBUG'
+      BENCH_DURATION: ${{ inputs.duration || '30' }}
+      BENCH_REPEATS: ${{ inputs.repeats || '3' }}
+      BENCH_PAYLOAD: ${{ inputs.payload || '64' }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2
+        with:
+          python-version: '3.14'
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Validate benchmark measurement logic
+        run: uv run --locked python -m unittest discover -s scripts -p test_benchmark_ws.py -v
+
+      - name: Install verified tcpkali2 0.4.0
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            https://github.com/limpo1989/tcpkali2/releases/download/v0.4.0/tcpkali2-x86_64-unknown-linux-gnu.tar.gz \
+            --output "$RUNNER_TEMP/tcpkali2.tar.gz"
+          echo "6b2e505e5a4df940b684f38e4d6d47ce52269aba5ff44703c6283bba7a6be42e  $RUNNER_TEMP/tcpkali2.tar.gz" | sha256sum --check --strict
+          mkdir -p "$RUNNER_TEMP/tcpkali2-bin"
+          tar -xzf "$RUNNER_TEMP/tcpkali2.tar.gz" -C "$RUNNER_TEMP/tcpkali2-bin" tcpkali2
+          echo "$RUNNER_TEMP/tcpkali2-bin" >> "$GITHUB_PATH"
+
+      - name: Record build environment
+        run: |
+          mkdir -p build/performance
+          {
+            uv --version
+            uv run --locked python --version
+            uv run --locked mojo --version
+            gcc --version
+            ldd --version
+            tcpkali2 --version
+            lscpu
+            free -h
+            env | sort | grep -E '^(CC|CFLAGS|BENCH_[A-Z_]+|ImageOS|ImageVersion|RUNNER_(OS|ARCH|ENVIRONMENT))='
+          } > build/performance/environment.txt
+
+      - name: Build optimized benchmark server
+        run: |
+          set -o pipefail
+          uv run --locked python scripts/build.py --build-dir build/performance benchmark-server \
+            2>&1 | tee build/performance/build.log
+
+      - name: Measure latency and throughput
+        run: |
+          uv run --locked python scripts/benchmark_ws.py \
+            --server build/performance/benchmark-server \
+            --output build/performance/results \
+            --duration "$BENCH_DURATION" \
+            --repeats "$BENCH_REPEATS" \
+            --payload "$BENCH_PAYLOAD"
+
+      - name: Upload measurements and diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: websocket-performance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/performance/environment.txt
+            build/performance/build.log
+            build/performance/results/
+          if-no-files-found: warn
+          retention-days: 30

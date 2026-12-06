@@ -42,6 +42,47 @@ MOJO=/path/to/mojo python3 scripts/test.py
 
 The build script checks the compiler version. It generates `build/mojolt.mojoc`, `build/transport.o`, `build/libmojolt_native.a`, and `build/native-link.json`; rebuild these files when changing SDK versions. Build individual components with `native`, `package`, `examples`, or `test-binaries`. Use `--build-dir` (or `MOJOLT_BUILD_DIR`) to select a separate artifact directory. The test runner accepts the same option, `--no-build`, and `--suite unit|integration|all`.
 
+## WebSocket performance in GitHub Actions
+
+[WebSocket performance](.github/workflows/performance.yml) runs on relevant pull
+requests and pushes to `main`, and can be started from **Actions → WebSocket
+performance → Run workflow**. Manual inputs select the measurement duration,
+repetitions, and binary payload size (defaults: 30 seconds, 3 runs, 64 bytes).
+Each run includes a separate five-second warmup.
+
+The workflow builds an isolated echo server and installs checksum-verified
+**tcpkali2 0.4.0**. It measures ping-pong with 1 and 16 connections, plus pipeline
+with 16, 500, and 1000 connections. The server uses up to two physical cores;
+the generator uses the remaining cores. SMT siblings are excluded, and the
+actual CPU allocation is recorded. At least two available physical cores are
+required. The local example server on port 8765 is not used.
+
+The Actions summary reports median responses per second, the throughput range,
+mean RTT, p99, and process CPU usage. Download the run artifact for raw CSV,
+JSON, logs, CPU samples, tool versions, and machine details. Percentiles in the
+summary are medians of the individual runs' percentiles, not pooled percentiles.
+Pipeline latency includes batching and queueing. Separate checks verify the
+contents of 100 binary echoes both before and after the suite; tcpkali2 does not
+validate every payload or drain every pending message when a load run ends.
+
+Connection failures, incorrect probe echoes, empty measurements, timeouts, and
+server crashes fail the job. There is no fixed throughput or latency gate on
+shared GitHub runners: hardware and scheduling vary between runs. These results
+measure that runner configuration, rather than a universal server capacity.
+
+Run the same suite locally after installing tcpkali2 0.4.0:
+
+```sh
+CFLAGS="-O3 -DNDEBUG" uv run --locked python scripts/build.py \
+  --build-dir build/performance benchmark-server
+uv run --locked python scripts/benchmark_ws.py \
+  --duration 30 --repeats 3 --payload 64
+```
+
+Use a new empty `--output` directory for another suite. `--server-workers N`
+selects the server core count explicitly while reserving the remaining physical
+cores for the generator.
+
 ## Component builds and toolchains
 
 The original `python scripts/build.py`, `python scripts/build.py echo
