@@ -70,3 +70,5 @@ Desktop.ini
 *.conda
 *.tar.bz2
 fix-modular-community-license.patch
+perf.data
+perf.data.old
