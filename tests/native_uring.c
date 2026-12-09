@@ -6,6 +6,7 @@
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,22 +38,42 @@ static void deny_setup(void) {
     assert(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
     assert(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0);
 }
+struct writer_context { int fd, interrupt; pthread_t waiter; };
+static volatile sig_atomic_t interruptions;
+static void record_interrupt(int signal_number) {
+    (void)signal_number;
+    ++interruptions;
+}
 static void *send_later(void *raw) {
+    struct writer_context *context = raw;
     struct timespec delay = {.tv_nsec = 20000000};
     nanosleep(&delay, NULL);
-    assert(write(*(int *)raw, "x", 1) == 1);
+    if (context->interrupt) {
+        assert(pthread_kill(context->waiter, SIGUSR1) == 0);
+        nanosleep(&delay, NULL);
+    }
+    assert(write(context->fd, "x", 1) == 1);
     return NULL;
+}
+static int64_t now_ms(void) {
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
 static int wait_for(void *ring, uint64_t wanted, uint32_t mask) {
     uint64_t ids[128];
     uint32_t flags[128];
-    for (int turn = 0; turn < 100; ++turn) {
-        int count = ws_uring_wait(ring, ids, flags, 128, 10);
+    int64_t deadline = now_ms() + 1000;
+    for (;;) {
+        int64_t remaining = deadline - now_ms();
+        if (remaining <= 0) return 0;
+        int count = ws_uring_wait(ring, ids, flags, 128, (int)remaining);
         assert(count >= 0);
+        if (now_ms() >= deadline) return 0;
+        /* Пустое уведомление или EINTR не завершают ожидание и не продлевают срок. */
         for (int i = 0; i < count; ++i)
             if (ids[i] == wanted && (flags[i] & mask)) return 1;
     }
-    return 0;
 }
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "deny") == 0) {
@@ -80,15 +101,19 @@ int main(int argc, char **argv) {
     /* Кольцо уже ждёт сокет; запись другого потока должна разбудить epoll через eventfd. */
     assert(ws_uring_wait(ring, ids, flags, 128, 0) == 0);
     pthread_t writer;
-    assert(pthread_create(&writer, NULL, send_later, &pair[1]) == 0);
-    struct timespec started, finished;
-    assert(clock_gettime(CLOCK_MONOTONIC, &started) == 0);
-    int ready = ws_uring_wait(ring, ids, flags, 128, 1000);
-    assert(ready == 1 && ids[0] == 1 && (flags[0] & EPOLLIN));
-    assert(clock_gettime(CLOCK_MONOTONIC, &finished) == 0);
-    double elapsed = (finished.tv_sec - started.tv_sec) + (finished.tv_nsec - started.tv_nsec) / 1e9;
-    assert(elapsed < 0.9);
+    struct writer_context context = {
+        .fd = pair[1], .interrupt = argc > 1 && strcmp(argv[1], "interrupt") == 0,
+        .waiter = pthread_self()
+    };
+    if (context.interrupt) {
+        struct sigaction action = {.sa_handler = record_interrupt};
+        assert(sigemptyset(&action.sa_mask) == 0);
+        assert(sigaction(SIGUSR1, &action, NULL) == 0);
+    }
+    assert(pthread_create(&writer, NULL, send_later, &context) == 0);
+    assert(wait_for(ring, 1, EPOLLIN));
     assert(pthread_join(writer, NULL) == 0);
+    if (context.interrupt) assert(interruptions > 0);
     char byte;
     assert(read(pair[0], &byte, 1) == 1 && byte == 'x');
     assert(ws_uring_wait(ring, ids, flags, 128, 0) == 0);

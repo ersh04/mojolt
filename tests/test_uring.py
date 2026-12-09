@@ -35,6 +35,13 @@ class IOUringTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ok io_uring", result.stdout)
 
+    def test_native_wait_retries_after_signal_interruption(self):
+        result = subprocess.run([str(self.native), "interrupt"], capture_output=True, text=True, timeout=15)
+        if result.returncode == 77:
+            self.skipTest(result.stdout.strip())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ok io_uring", result.stdout)
+
     def test_denied_setup_does_not_leak_descriptors(self):
         result = subprocess.run([str(self.native), "deny"], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
