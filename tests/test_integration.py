@@ -91,7 +91,7 @@ class Peer:
 
 @contextmanager
 def running_server(host="127.0.0.1"):
-    process = subprocess.Popen([str(BUILD / "server-fixture"), host], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    process = subprocess.Popen([str(BUILD / "server-fixture"), host, os.environ.get("MOJOLT_IO_BACKEND", "epoll")], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         if not select.select([process.stdout], [], [], 10)[0]:
             raise AssertionError("server did not become ready")

@@ -375,7 +375,7 @@ uv run python scripts/build.py native package
 uv run mojo build -I build your_app.mojo -Xlinker build/transport.o -o build/your_app
 ```
 
-The native bridge combines `native/transport.c`, `native/threading.c`, `native/control.c`, and `native/tls.c` into the existing `build/transport.o` link target. These files wrap Linux socket, epoll, eventfd, opaque POSIX thread/mutex APIs, and optional OpenSSL TLS operations. Worker management, task queues, and WebSocket processing remain in Mojo. Applications using the network transport must link the generated `build/transport.o` object file, as shown above.
+The native bridge combines `native/transport.c`, `native/threading.c`, `native/control.c`, `native/tls.c`, and `native/uring.c` into the existing `build/transport.o` link target. These files wrap Linux socket, epoll, eventfd, opaque POSIX thread/mutex APIs, optional OpenSSL TLS operations, and io_uring readiness notifications. Worker management, task queues, and WebSocket processing remain in Mojo. Applications using the network transport must link the generated `build/transport.o` object file, as shown above.
 
 ## Worker architecture
 
@@ -507,6 +507,78 @@ detached. Context addresses remain stable until join. Interoperability tests
 exercise concurrent native threads, Mojo allocations/destruction, context
 passing, repeated joins, and initialization failures on Mojo 1.2.0. Python
 interpreter access from worker callbacks is outside this verified contract.
+
+## io_uring notifications through epoll
+
+Select the socket readiness backend when constructing a server:
+
+```mojo
+var server = Server[echo](
+    "127.0.0.1", 8765,
+    worker_count=2,
+    io_backend="io_uring",
+    io_uring_entries=256,
+)
+server.serve_forever()
+```
+
+| Setting | Behavior |
+| --- | --- |
+| `io_backend="epoll"` | Default; keep the existing socket readiness path. |
+| `io_backend="io_uring"` | Require an io_uring ring per worker; report initialization errors. |
+| `io_backend="auto"` | Try io_uring, falling back to epoll for unsupported or denied setup. Resource exhaustion remains an error. |
+| `io_uring_entries=256` | Submission queue size, from 2 to 32768; independent of the number of outstanding socket polls. |
+
+Each reactor creates a nonblocking, close-on-exec `eventfd`, registers it using
+`io_uring_register(..., IORING_REGISTER_EVENTFD, ...)`, and adds it to its existing
+`epoll`. This is the syscall equivalent of liburing's `io_uring_register_eventfd`
+helper; liburing is not required. New code builds with Linux UAPI headers and
+uses only libc. The ring requires `IORING_FEAT_NODROP` (Linux 5.5 or later) and
+permission to invoke the io_uring syscalls. The io_uring backend supports up to
+32768 connections per worker. `auto` falls back only during initialization;
+ring-level runtime errors stop the affected reactor through the existing worker lifecycle.
+
+Accepted sockets use single-shot `IORING_OP_POLL_ADD`. When a poll completes,
+the kernel posts a CQE and signals the registered eventfd. `epoll_wait` wakes;
+the handler drains eventfd and consumes CQ entries. Notifications are hints,
+and their counter is not treated as a CQE count. CQ entries left after a bounded
+batch are consumed on subsequent turns before waiting. See the kernel interface
+contract in [io_uring_register(2)](https://man7.org/linux/man-pages/man2/io_uring_register.2.html).
+
+Readiness results feed the same WebSocket/TLS handlers as epoll. Actual reads
+and writes remain nonblocking transport calls; this backend does not submit
+`IORING_OP_RECV` or `IORING_OP_SEND`. OpenSSL keeps its existing socket BIO,
+retry buffers, and worker ownership. TLS computation runs on the connection's
+worker without a separate TLS pool. Listeners and worker command channels
+remain registered directly in epoll, and command processing remains available
+when many socket completions are ready.
+
+Each poll carries a generation token. Mask changes and connection removal
+cancel obsolete polls; late CQEs cannot affect a new connection reusing a file
+descriptor or registry slot. The next reactor turn rearms consumed single-shot
+polls after their handlers run. Ring teardown precedes connection destruction;
+io_uring requests contain no borrowed application-buffer pointers.
+
+Build and run the [io_uring echo example](examples/io_uring_server.mojo):
+
+```sh
+uv run --locked python scripts/build.py example-io-uring
+./build/example-io-uring 127.0.0.1 8765 2
+```
+
+The `shutdown` text message requests graceful termination. Existing examples
+and applications retain epoll unless they select another backend. For tests,
+`--io-backend io_uring` selects the backend in the server fixtures:
+
+```sh
+uv run --locked python scripts/test.py --io-backend io_uring
+uv run --locked python scripts/test.py --tls openssl --io-backend io_uring --build-dir build/uring-tls
+```
+
+The full suite also checks CQ notification, cancellation, descriptor reuse,
+completion batches, and syscall denial. Protocol, worker, and TLS regressions
+are repeated through io_uring when the test environment permits it; native
+setup-denial and fallback tests also run when ring creation is unavailable.
 
 ## Examples and validation
 

@@ -51,7 +51,7 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertIn("__glibc >=2.34", record["depends"])
         for name in ("lib/mojo/mojolt.mojoc", "lib/mojolt/transport.o",
                      "lib/libmojolt_native.a", "include/mojolt/threading.h",
-                     "include/mojolt/control.h", "share/licenses/mojolt/LICENSE"):
+                     "include/mojolt/control.h", "include/mojolt/uring.h", "share/licenses/mojolt/LICENSE"):
             with self.subTest(path=name):
                 self.assertIn(name, record["files"])
                 self.assertTrue((PREFIX / name).is_file())

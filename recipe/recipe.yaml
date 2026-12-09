@@ -50,6 +50,7 @@ tests:
         - lib/mojo/mojolt.mojoc
         - lib/mojolt/transport.o
         - lib/libmojolt_native.a
+        - include/mojolt/uring.h
         - include/mojolt/control.h
         - include/mojolt/threading.h
         - share/licenses/mojolt/LICENSE

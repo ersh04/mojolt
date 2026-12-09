@@ -32,7 +32,8 @@ def main() raises:
     var maximum = Int(String(args[6])) if len(args) > 6 else 13
     var config = TLSServerConfig(args[1], args[2], minimum_version=minimum, maximum_version=maximum)
     var server = Server[echo](
-        host, 0, tls=config^, worker_count=count, cpu_affinity=len(args) > 7,
+        host, 0, tls=config^, worker_count=count, cpu_affinity=len(args) > 7 and String(args[7]) == "pin",
+        io_backend=String(args[8]) if len(args) > 8 else "epoll",
         max_connections=128, max_tls_handshakes=32, max_request_body_size=1048576,
         max_pending_bytes=4194304, tls_handshake_timeout_ms=500,
         handshake_timeout_ms=500, close_timeout_ms=500, idle_timeout_ms=10000,

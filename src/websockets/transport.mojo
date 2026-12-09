@@ -6,6 +6,7 @@ Only the synchronous client uses the waiting facade backed by poll.
 
 from std.collections import Span
 from std.ffi import external_call
+from std.memory import OptionalPointer
 from mojolt.websockets.aliases import Bytes, DEFAULT_BUFFER_SIZE
 from mojolt.websockets.tls import TLSContext, TLSHandle, tls_error
 
@@ -174,25 +175,74 @@ struct Transport(Movable):
         return offset
 
 
+def io_uring_available() -> Bool:
+    """Проверить создание кольца и регистрацию eventfd в текущем окружении."""
+    return external_call["ws_uring_probe", Int32]() == 0
+
+
 struct Poller(Movable):
+    """Объединить завершения io_uring и обычные события в существующем epoll."""
     var owner: Transport
+    var _uring: OptionalPointer[UInt8, MutUntrackedOrigin]
     var ids: List[UInt64]
     var flags: List[UInt32]
-    def __init__(out self) raises:
+
+    def __init__(out self, io_backend: String = "epoll", max_connections: Int = 1024, io_uring_entries: Int = 256) raises:
+        if io_backend not in ("epoll", "io_uring", "auto"):
+            raise Error("Expected io_backend epoll, io_uring, or auto")
+        if io_uring_entries < 2 or io_uring_entries > 32768 or max_connections < 1:
+            raise Error("Invalid io_uring limits")
         var fd = external_call["ws_epoll_create", Int32]()
         if fd < 0:
             raise transport_error("epoll_create1")
         self.owner = Transport(fd)
+        self._uring = None
         self.ids = List[UInt64](length=128, fill=0)
         self.flags = List[UInt32](length=128, fill=0)
+        if io_backend != "epoll":
+            if max_connections > 32768:
+                raise Error("io_uring supports at most 32768 connections per worker")
+            self._uring = external_call["ws_uring_new", OptionalPointer[UInt8, MutUntrackedOrigin]](fd, UInt32(io_uring_entries), UInt32(max_connections))
+            if not self._uring:
+                var error = external_call["ws_errno", Int32]()
+                if io_backend != "auto" or external_call["ws_uring_fallback_error", Int32](error) == 0:
+                    raise Error("io_uring initialization: errno=", error)
+
+    def __deinit__(deinit self):
+        if self._uring:
+            external_call["ws_uring_free", NoneType](self._uring)
+
+    def close(mut self):
+        if self._uring:
+            external_call["ws_uring_free", NoneType](self._uring)
+            self._uring = None
+        self.owner.close()
+
+    def using_io_uring(self) -> Bool:
+        return Bool(self._uring)
+
+    def forget(self, id: UInt64) raises:
+        if self._uring and external_call["ws_uring_forget", Int32](self._uring, id) != 0:
+            raise transport_error("io_uring poll cancellation")
+
     def watch(self, operation: Int, fd: Int32, id: UInt64, writing: Bool = False) raises:
+        # Слушающий сокет и канал управления сохраняют прямую регистрацию в epoll.
         if external_call["ws_epoll_watch", Int32](self.owner.fd, Int32(operation), fd, id, Int32(writing)) != 0:
             raise transport_error("epoll_ctl")
+
     def watch_mask(self, operation: Int, fd: Int32, id: UInt64, mask: UInt32) raises:
-        if external_call["ws_epoll_watch_mask", Int32](self.owner.fd, Int32(operation), fd, id, mask) != 0:
+        if self._uring:
+            if external_call["ws_uring_watch", Int32](self._uring, Int32(operation), fd, id, mask) != 0:
+                raise transport_error("io_uring poll registration")
+        elif external_call["ws_epoll_watch_mask", Int32](self.owner.fd, Int32(operation), fd, id, mask) != 0:
             raise transport_error("epoll_ctl")
+
     def wait(mut self, timeout_ms: Int) raises -> Int:
-        var count = external_call["ws_epoll_wait", Int32](self.owner.fd, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(128), Int32(timeout_ms))
+        var count: Int32
+        if self._uring:
+            count = external_call["ws_uring_wait", Int32](self._uring, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(128), Int32(timeout_ms))
+        else:
+            count = external_call["ws_epoll_wait", Int32](self.owner.fd, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(128), Int32(timeout_ms))
         if count == -1:
-            raise transport_error("epoll_wait")
+            raise transport_error("reactor wait")
         return max(0, Int(count))

@@ -11,9 +11,10 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 MOJO_VERSION = "1.2.0"
-NATIVE_SOURCES = ("transport", "threading", "control", "tls")
+NATIVE_SOURCES = ("transport", "threading", "control", "tls", "uring")
 TARGETS = {
     "benchmark-server": "scripts/benchmark_ws_server.mojo",
+    "uring-fixture": "tests/uring_fixture.mojo",
     "unit": "tests/unit.mojo", "protocol": "tests/protocol.mojo",
     "libc": "tests/libc.mojo", "thread-interop": "tests/thread_interop.mojo",
     "worker-fixture": "tests/worker_fixture.mojo", "workers": "tests/workers.mojo",
@@ -21,12 +22,13 @@ TARGETS = {
     "tls-client-fixture": "tests/tls_client_fixture.mojo",
     "server-fixture": "tests/server_fixture.mojo",
     "client-fixture": "tests/client_fixture.mojo", "echo": "src/main.mojo",
+    "example-io-uring": "examples/io_uring_server.mojo",
     "example-client": "examples/client.mojo",
     "example-multithreaded": "examples/multithreaded_server.mojo",
     "example-tls-server": "examples/tls_server.mojo",
     "example-tls-client": "examples/tls_client.mojo",
 }
-EXAMPLES = ("echo", "example-client", "example-multithreaded", "example-tls-server", "example-tls-client")
+EXAMPLES = ("example-io-uring", "echo", "example-client", "example-multithreaded", "example-tls-server", "example-tls-client")
 TEST_TARGETS = tuple(name for name in TARGETS if name not in EXAMPLES and name != "benchmark-server")
 
 

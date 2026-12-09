@@ -219,8 +219,14 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
     var _tls_context: Optional[TLSContext]
     var tls_handshake_timeout_ms: Int
     var max_tls_handshakes: Int
+    var io_backend: String
+    var io_uring_entries: Int
 
-    def __init__(out self, host: String, port: Int, max_request_body_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, max_connections: Int = 1024, max_pending_bytes: Int = 20971520, handshake_timeout_ms: Int = 10000, idle_timeout_ms: Int = 60000, close_timeout_ms: Int = 5000, origins: Optional[List[String]] = None, *, worker_count: Int = 1, cpu_affinity: Bool = False, affinity_strict: Bool = True, task_queue_capacity: Int = 1024, shutdown_timeout_ms: Int = 5000, startup_timeout_ms: Int = 10000, backlog: Int = 128, tls: Optional[TLSServerConfig] = None, tls_handshake_timeout_ms: Int = 10000, max_tls_handshakes: Int = 128) raises:
+    def __init__(out self, host: String, port: Int, max_request_body_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, max_connections: Int = 1024, max_pending_bytes: Int = 20971520, handshake_timeout_ms: Int = 10000, idle_timeout_ms: Int = 60000, close_timeout_ms: Int = 5000, origins: Optional[List[String]] = None, *, worker_count: Int = 1, cpu_affinity: Bool = False, affinity_strict: Bool = True, task_queue_capacity: Int = 1024, shutdown_timeout_ms: Int = 5000, startup_timeout_ms: Int = 10000, backlog: Int = 128, tls: Optional[TLSServerConfig] = None, tls_handshake_timeout_ms: Int = 10000, max_tls_handshakes: Int = 128, io_backend: String = "epoll", io_uring_entries: Int = 256) raises:
+        if io_backend not in ("epoll", "io_uring", "auto") or io_uring_entries < 2 or io_uring_entries > 32768:
+            raise Error("Invalid io_uring configuration")
+        if io_backend != "epoll" and max_connections > 32768:
+            raise Error("io_uring supports at most 32768 connections per worker")
         if tls_handshake_timeout_ms < 1 or max_tls_handshakes < 1:
             raise Error("Invalid TLS limits")
         if worker_count < 0 or task_queue_capacity < 1 or shutdown_timeout_ms < 1 or startup_timeout_ms < 1 or backlog < 1:
@@ -258,6 +264,8 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
         self._tls_context = None
         self.tls_handshake_timeout_ms = tls_handshake_timeout_ms
         self.max_tls_handshakes = max_tls_handshakes
+        self.io_backend = io_backend
+        self.io_uring_entries = io_uring_entries
 
     def __deinit__(deinit self):
         self.shutdown()
@@ -343,6 +351,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                     shutdown_timeout_ms=self.shutdown_timeout_ms, backlog=self.backlog,
                     tls=self.tls, tls_handshake_timeout_ms=self.tls_handshake_timeout_ms,
                     max_tls_handshakes=self.max_tls_handshakes,
+                    io_backend=self.io_backend, io_uring_entries=self.io_uring_entries,
                 ))
                 cpus.append(available[i % len(available)] if self.cpu_affinity else -1)
             var manager = WorkerManager(count, self.task_queue_capacity, self.max_request_body_size, self.startup_timeout_ms)
@@ -368,7 +377,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
 
     def _serve_local(mut self) raises:
         """Own one epoll instance and run only this reactor's connection state."""
-        var poller = Poller()
+        var poller = Poller(self.io_backend, self.max_connections, self.io_uring_entries)
         poller.watch(1, self.ln.fd, 0)
         if self._control:
             var control = self._control.value().ptr()[].worker_handle(self._worker_id)
@@ -379,6 +388,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
         try:
             self._loop(poller)
         finally:
+            poller.close()
             self.shutdown()
 
     def _begin_shutdown(mut self, poller: Poller) raises:
@@ -402,6 +412,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
     def _watch(mut client: WSConnection, poller: Poller, id: UInt64) raises:
         """Маска готовности определяется текущей операцией TLS, включая установление соединения."""
         if client.conn.is_closed():
+            poller.forget(id)
             return
         var mask = client.conn.interest(client.pending() > 0)
         if mask != client._watch_mask:
@@ -549,6 +560,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 else:
                     timeout = timeout or now - client.last_activity >= self.idle_timeout_ms
                 if timeout:
+                    poller.forget(id)
                     # Closing the sole descriptor removes it from epoll.
                     var removed = self.clients.pop(id)
                     removed.abort()

@@ -34,8 +34,7 @@ def available():
 def server(cert, key, workers=1, host="127.0.0.1", minimum=12, maximum=13, pin=False):
     command = [str(TLS_SERVER), str(cert), str(key), str(workers), host,
                str(minimum), str(maximum)]
-    if pin:
-        command.append("pin")
+    command.extend(("pin" if pin else "-", os.environ.get("MOJOLT_IO_BACKEND", "epoll")))
     with tempfile.TemporaryFile() as logs:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=logs, text=True)
         try:
