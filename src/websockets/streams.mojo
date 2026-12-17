@@ -102,7 +102,7 @@ struct StreamReader(Copyable, Movable, Streamable):
     var offset: Int
 
     def __init__(out self):
-        self.buffer = Bytes(capacity=DEFAULT_BUFFER_SIZE)
+        self.buffer = Bytes()
         self.offset = 0
         self.eof = False
 

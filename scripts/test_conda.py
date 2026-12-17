@@ -65,7 +65,7 @@ mojo-compiler = "==1.2.0"
 python = ">=3.14,<3.15"
 
 [tasks]
-build-example = 'mojo build app.mojo -Xlinker "$CONDA_PREFIX/lib/mojolt/transport.o" -o app'
+build-example = 'mojo build app.mojo -Xlinker "$CONDA_PREFIX/lib/mojolt/transport.o" -Xlinker -lz -o app'
 '''
     (workspace / "pixi.toml").write_text(manifest)
     shutil.copyfile(ROOT / "tests/packaging/server.mojo", workspace / "app.mojo")

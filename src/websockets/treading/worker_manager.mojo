@@ -1,4 +1,5 @@
 """Start, supervise, stop, and join independently owned Mojo reactors."""
+from mojolt.websockets.treading.budget import QueueBudget
 from std.ffi import external_call
 from std.memory import ArcPointer, OwnedPointer, Pointer
 from std.runtime import initialize_runtime
@@ -111,6 +112,7 @@ struct WorkerManager(Movable):
         capacity: Int,
         max_payload_bytes: Int,
         startup_timeout_ms: Int = 10000,
+        budget: QueueBudget = QueueBudget(),
     ) raises:
         if (
             workers < 1
@@ -120,7 +122,7 @@ struct WorkerManager(Movable):
         ):
             raise Error("Invalid worker manager limits")
         self.group = ArcPointer(
-            GroupControl(workers, capacity, max_payload_bytes)
+            GroupControl(workers, capacity, max_payload_bytes, budget)
         )
         self.records = List[WorkerRecord](capacity=workers)
         self.startup_timeout_ms = startup_timeout_ms

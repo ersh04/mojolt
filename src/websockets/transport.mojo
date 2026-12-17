@@ -176,12 +176,12 @@ struct Transport(Movable):
 
 
 def io_uring_available() -> Bool:
-    """Проверить создание кольца и регистрацию eventfd в текущем окружении."""
+    """Probe ring creation and eventfd registration in this environment."""
     return external_call["ws_uring_probe", Int32]() == 0
 
 
 struct Poller(Movable):
-    """Объединить завершения io_uring и обычные события в существующем epoll."""
+    """Merge io_uring completions and ordinary events in the same epoll instance."""
     var owner: Transport
     var _uring: OptionalPointer[UInt8, MutUntrackedOrigin]
     var ids: List[UInt64]
@@ -226,7 +226,7 @@ struct Poller(Movable):
             raise transport_error("io_uring poll cancellation")
 
     def watch(self, operation: Int, fd: Int32, id: UInt64, writing: Bool = False) raises:
-        # Слушающий сокет и канал управления сохраняют прямую регистрацию в epoll.
+        # Keep the listener and control channel registered directly with epoll.
         if external_call["ws_epoll_watch", Int32](self.owner.fd, Int32(operation), fd, id, Int32(writing)) != 0:
             raise transport_error("epoll_ctl")
 

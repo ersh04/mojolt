@@ -299,9 +299,9 @@ struct Frame(Copyable, Equatable, Movable, Writable):
             result.write(hex(value), " ")
         return result
 
-    def check(self) raises:
+    def check(self, compression: Bool = False) raises:
         # Check RFC 6455 constraints before writing a frame or delivering it to the application
-        if self.rsv1 or self.rsv2 or self.rsv3:
+        if (self.rsv1 and (not compression or self.opcode not in (1, 2))) or self.rsv2 or self.rsv3:
             raise Error("ProtocolError: reserved bits must be zero")
         if self.opcode not in DATA_OPCODES and self.opcode not in CTRL_OPCODES:
             raise Error("ProtocolError: invalid opcode")
@@ -314,11 +314,11 @@ struct Frame(Copyable, Equatable, Movable, Writable):
 
     def serialize[
         gen_mask_func: def() thin -> Bytes = gen_mask
-    ](self, *, mask: Bool) raises -> Bytes:
-        self.check()
+    ](self, *, mask: Bool, compression: Bool = False) raises -> Bytes:
+        self.check(compression)
         var length = len(self.data)
         var output = Bytes(capacity=length + MAX_FRAME_OVERHEAD)
-        var first = self.opcode | (128 if self.fin else 0)
+        var first = self.opcode | (128 if self.fin else 0) | (64 if self.rsv1 else 0)
         output.append(Byte(first))
         var second = 128 if mask else 0
         if length < 126:
@@ -348,7 +348,7 @@ struct Frame(Copyable, Equatable, Movable, Writable):
     @staticmethod
     def parse[
         T: Streamable
-    ](stream_ptr: Pointer[mut=True, T, _], *, mask: Bool, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE) raises -> Optional[
+    ](stream_ptr: Pointer[mut=True, T, _], *, mask: Bool, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, compression: Bool = False, continuation: Int = -1) raises -> Optional[
         Frame
     ]:
         # Save the position so an incomplete TCP packet does not consume part of a frame
@@ -365,8 +365,10 @@ struct Frame(Copyable, Equatable, Movable, Writable):
         # Reject unsupported extensions and control-frame violations immediately,
         # even if a malicious peer never sends the declared payload.
         var opcode = head1 & 15
-        if head1 & 112 != 0 or (opcode not in DATA_OPCODES and opcode not in CTRL_OPCODES):
+        if head1 & 48 != 0 or (head1 & 64 != 0 and (not compression or opcode not in (1, 2))) or (opcode not in DATA_OPCODES and opcode not in CTRL_OPCODES):
             raise Error("ProtocolError: invalid frame header")
+        if opcode in DATA_OPCODES and continuation >= 0 and Int(opcode == 0) != continuation:
+            raise Error("ProtocolError: invalid fragmentation")
         var length = head2 & 127
         if opcode in CTRL_OPCODES and (length > 125 or head1 & 128 == 0):
             raise Error("ProtocolError: invalid control frame")
@@ -413,7 +415,7 @@ struct Frame(Copyable, Equatable, Movable, Writable):
         )
         # Transfer the decoded payload without changing the public constructor.
         frame.data = data^
-        frame.check()
+        frame.check(compression)
         return frame^
 
 

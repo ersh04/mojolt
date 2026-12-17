@@ -1,7 +1,7 @@
 """Microbenchmark frame processing, binary echo, UTF-8, and Base64.
 
 Build after python3 scripts/build.py native package:
-.venv/bin/mojo build -I build scripts/benchmark_protocol.mojo -Xlinker build/transport.o -o build/benchmark-protocol
+.venv/bin/mojo build -I build scripts/benchmark_protocol.mojo -Xlinker build/transport.o -Xlinker -lz -o build/benchmark-protocol
 Run: ./build/benchmark-protocol
 Columns: operation, size, iterations, milliseconds, checksum.
 Random key generation and network latency are excluded.

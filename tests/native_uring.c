@@ -70,7 +70,7 @@ static int wait_for(void *ring, uint64_t wanted, uint32_t mask) {
         int count = ws_uring_wait(ring, ids, flags, 128, (int)remaining);
         assert(count >= 0);
         if (now_ms() >= deadline) return 0;
-        /* Пустое уведомление или EINTR не завершают ожидание и не продлевают срок. */
+        /* An empty wakeup or EINTR does not end the wait or extend its deadline. */
         for (int i = 0; i < count; ++i)
             if (ids[i] == wanted && (flags[i] & mask)) return 1;
     }
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
     assert(ws_uring_watch(ring, EPOLL_CTL_ADD, pair[0], 1, EPOLLIN) == 0);
     uint64_t ids[128];
     uint32_t flags[128];
-    /* Кольцо уже ждёт сокет; запись другого потока должна разбудить epoll через eventfd. */
+    /* A write from another thread must wake epoll through eventfd. */
     assert(ws_uring_wait(ring, ids, flags, 128, 0) == 0);
     pthread_t writer;
     struct writer_context context = {
@@ -117,7 +117,7 @@ int main(int argc, char **argv) {
     char byte;
     assert(read(pair[0], &byte, 1) == 1 && byte == 'x');
     assert(ws_uring_wait(ring, ids, flags, 128, 0) == 0);
-    /* Изменение интереса отменяет старую операцию без доставки её позднего CQE. */
+    /* Changing interest cancels the previous poll and suppresses stale completions. */
     assert(ws_uring_watch(ring, EPOLL_CTL_MOD, pair[0], 1, EPOLLOUT) == 0);
     assert(wait_for(ring, 1, EPOLLOUT));
     assert(ws_uring_watch(ring, EPOLL_CTL_MOD, pair[0], 1, EPOLLIN) == 0);
@@ -130,7 +130,7 @@ int main(int argc, char **argv) {
     assert(wait_for(ring, 2, EPOLLIN));
     assert(ws_uring_forget(ring, 2) == 0);
     close(pair[0]); close(pair[1]);
-    /* CQ больше выходного массива: все завершения должны дойти после одного уведомления. */
+    /* CQ A single notification covers a completion queue larger than the output array. */
     int sockets[192][2];
     int seen[192] = {0}, total = 0;
     for (unsigned i = 0; i < 192; ++i) {
@@ -165,7 +165,7 @@ int main(int argc, char **argv) {
     assert(total == 192 && got_control);
     for (int i = 0; i < 192; ++i) { close(sockets[i][0]); close(sockets[i][1]); }
     close(control);
-    /* Незавершённый запрос при уничтожении кольца не владеет дескриптором приложения. */
+    /* An outstanding request does not own the application descriptor at ring teardown. */
     assert(socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair) == 0);
     assert(ws_uring_watch(ring, EPOLL_CTL_ADD, pair[0], 400, EPOLLIN) == 0);
     assert(ws_uring_wait(ring, ids, flags, 128, 0) == 0);

@@ -9,10 +9,14 @@ from std.memory import ArcPointer, Pointer
 from std.ffi import external_call
 from mojolt.websockets.aliases import Bytes, DEFAULT_BUFFER_SIZE, DEFAULT_MAX_REQUEST_BODY_SIZE
 from mojolt.websockets.frames import Frame, OpCode
-from mojolt.websockets.http import HTTPRequest
+from mojolt.websockets.http import HTTPRequest, HTTPResponse
+from mojolt.websockets.sync.deadlines import Deadlines
+from mojolt.websockets.treading.budget import QueueBudget, Reservation, DEFAULT_QUEUE_BYTES
 from mojolt.websockets.logger import logger
 from mojolt.websockets.protocol import CONNECTING, OPEN, CLOSING, CLOSED
-from mojolt.websockets.protocol.base import receive_data, receive_eof, send_text, send_binary, send_ping, send_close, fail
+from mojolt.websockets.protocol.messages import MessageStream
+from mojolt.websockets.protocol.negotiation import Negotiation
+from mojolt.websockets.protocol.base import parse_handshake, compact_input, receive_eof, send_text, send_binary, send_ping, send_close, fail
 from mojolt.websockets.protocol.server import ServerProtocol
 from mojolt.websockets.transport import Transport, Poller, now_ms
 from mojolt.websockets.tls import TLSServerConfig, TLSContext
@@ -31,8 +35,7 @@ struct WSConnection(Movable):
     """
     var conn: Transport
     var protocol: ServerProtocol
-    var message: Bytes
-    var message_opcode: Int
+    var messages: MessageStream
     var outgoing: Bytes
     var outgoing_offset: Int
     var max_pending_bytes: Int
@@ -47,12 +50,17 @@ struct WSConnection(Movable):
     var _watch_mask: UInt32
     var tls_ready_at: Int
     var _local_ready: Bool
+    var _route: Int
+    var _output: Reservation
+    var _input: Reservation
+    var path: String
+    var query_string: String
+    var subprotocol: String
 
-    def __init__(out self, var conn: Transport, var protocol: ServerProtocol, max_pending_bytes: Int = 20971520, close_timeout_ms: Int = 5000):
+    def __init__(out self, var conn: Transport, var protocol: ServerProtocol, max_pending_bytes: Int = 20971520, close_timeout_ms: Int = 5000, budget: QueueBudget = QueueBudget()):
         self.conn = conn^
         self.protocol = protocol^
-        self.message = Bytes()
-        self.message_opcode = OpCode.OP_BINARY
+        self.messages = MessageStream()
         self.outgoing = Bytes()
         self.outgoing_offset = 0
         self.max_pending_bytes = max_pending_bytes
@@ -67,6 +75,26 @@ struct WSConnection(Movable):
         self._watch_mask = self.conn.interest()
         self.tls_ready_at = self.accepted_at if self.conn.tls_ready() else 0
         self._local_ready = False
+        self._route = -1
+        self._output = Reservation(budget)
+        self._input = Reservation(budget)
+        self.path = ""
+        self.query_string = ""
+        self.subprotocol = ""
+
+    def _notify_close(mut self, router: Router):
+        if self._route < 0:
+            return
+        ref route = router.handlers[self._route]
+        self._route = -1
+        if route.on_close:
+            var received = self.protocol.get_close_rcvd()
+            var code = Int(received.value().code) if received else 1006
+            var reason = received.value().reason if received else ""
+            try:
+                route.on_close.value()(self, code, reason)
+            except error:
+                logger.debug("Close handler failed: ", error)
 
     def identifier(self) -> ConnectionId:
         """Return a run-scoped ID suitable for cross-thread commands."""
@@ -91,22 +119,32 @@ struct WSConnection(Movable):
     def pending(self) -> Int:
         return len(self.outgoing) - self.outgoing_offset
 
-    def collect(mut self) raises:
+    def collect(mut self, *, handshake: Bool = False) raises:
         var data = self.protocol.data_to_send()
-        if len(data) > self.max_pending_bytes - self.pending():
-            raise Error("Outgoing queue limit exceeded")
-        # An empty collection leaves partially sent output in place.
-        if len(data) > 0:
-            if self.pending() == 0:
+        if data:
+            # Leave room for one server Close even if the data queue is full.
+            var closing = self.protocol.get_state() == CLOSING and self.closing_at == 0
+            var limit = self.max_pending_bytes + (127 if closing else 0)
+            var reserve = 127 if self.protocol.get_state() == OPEN and not handshake else 0
+            var needed = self.pending() + len(data)
+            if needed > limit:
+                raise Error("Outgoing queue limit exceeded")
+            if self.pending() == 0 and self._output.resize(data.capacity() + reserve):
                 self.outgoing = data^
                 self.outgoing_offset = 0
-            else:
-                # Compact only after at least half the buffer has been consumed.
-                if self.outgoing_offset >= self.pending():
-                    var remaining = Bytes(self.outgoing[self.outgoing_offset:])
-                    self.outgoing = remaining^
-                    self.outgoing_offset = 0
+            elif len(self.outgoing) + len(data) <= self.outgoing.capacity() and self._output.resize(self.outgoing.capacity() + reserve):
                 self.outgoing.extend(data[:])
+            else:
+                var capacity = min(limit, max(needed, 2 * self.pending()))
+                if not self._output.resize(capacity + reserve):
+                    capacity = needed
+                    if not self._output.resize(capacity + reserve):
+                        raise Error("Server queue budget exceeded")
+                var next = Bytes(capacity=capacity)
+                next.extend(self.outgoing[self.outgoing_offset:])
+                next.extend(data[:])
+                self.outgoing = next^
+                self.outgoing_offset = 0
         if self.protocol.get_state() == CLOSING and self.closing_at == 0:
             self.closing_at = now_ms()
         if self.protocol.get_eof_sent():
@@ -125,7 +163,7 @@ struct WSConnection(Movable):
         self.collect()
 
     def is_text(self) -> Bool:
-        return self.message_opcode == OpCode.OP_TEXT
+        return self.messages.opcode == OpCode.OP_TEXT
 
     def close(mut self, code: Int = 1000, reason: String = "") raises:
         """Start the closing handshake; the reactor enforces its deadline."""
@@ -141,7 +179,7 @@ struct WSConnection(Movable):
         self.protocol.set_state(CLOSED)
 
     def flush(mut self, flags: UInt32 = 0) raises:
-        """Продвинуть запись или завершение TLS без ожидания готовности сокета."""
+        """Advance a write or TLS shutdown without blocking."""
         if self.conn.is_closed():
             return
         if self.conn.tls_closing():
@@ -154,7 +192,7 @@ struct WSConnection(Movable):
         var waiting = self.conn.write_wait()
         if self.pending() > 0 and waiting != 0 and flags & waiting == 0:
             return
-        # Бюджет ограничивает работу одного соединения за итерацию реактора.
+        # Bound work per connection per reactor turn.
         var budget = 262144
         while self.pending() > 0 and budget > 0:
             var end = min(len(self.outgoing), self.outgoing_offset + budget)
@@ -166,7 +204,8 @@ struct WSConnection(Movable):
             self.outgoing_offset += count
             budget -= count
         if self.pending() == 0:
-            self.outgoing.clear()
+            self.outgoing = Bytes()
+            _ = self._output.resize(0)
             self.outgoing_offset = 0
             if self.close_after_write:
                 if self.closing_at == 0:
@@ -179,15 +218,77 @@ struct WSConnection(Movable):
 comptime ConnHandler = def(mut conn: WSConnection, data: Span[Byte, _]) raises thin -> None
 
 
-struct Server[handler: ConnHandler](Movable, WorkerReactor):
-    """Run one caller-owned reactor or manage independent native workers.
+comptime MessageHandler = def(mut conn: WSConnection, data: Bytes) raises thin -> None
+comptime OpenHandler = def(mut conn: WSConnection) raises thin -> None
+comptime CloseHandler = def(mut conn: WSConnection, code: Int, reason: String) raises thin -> None
+comptime RequestHandler = def(request: HTTPRequest) raises thin -> Optional[HTTPResponse]
 
-    Existing positional options retain their meanings. worker_count=1 keeps
-    the original direct execution path; zero chooses the caller's affinity
-    count. Limits on connections, buffers, and queues apply to each worker.
-    Mutable connection state never leaves its reactor. Only ServerHandle may
-    be used concurrently; Server lifecycle methods belong to its owner.
-    """
+
+def _dispatch[handler: ConnHandler](mut conn: WSConnection, data: Bytes) raises:
+    handler(conn, data[:])
+
+
+def _missing(mut conn: WSConnection, data: Span[Byte, _]) raises:
+    raise Error("No WebSocket route configured")
+
+
+@fieldwise_init
+struct Route(Copyable, Movable):
+    var handler: MessageHandler
+    var on_open: Optional[OpenHandler]
+    var on_close: Optional[CloseHandler]
+    var check_request: Optional[RequestHandler]
+    var subprotocols: List[String]
+    var compression: Bool
+
+
+struct Router(Copyable, Movable):
+    """Match the raw, case-sensitive URI path once before switching protocols."""
+    var routes: Dict[String, Int]
+    var handlers: List[Route]
+    var fallback: Int
+
+    def __init__(out self):
+        self.routes = Dict[String, Int]()
+        self.handlers = List[Route]()
+        self.fallback = -1
+
+    def add[handler: ConnHandler](mut self, path: String, *, on_open: Optional[OpenHandler] = None,
+        on_close: Optional[CloseHandler] = None, check_request: Optional[RequestHandler] = None,
+        subprotocols: List[String] = List[String](), compression: Bool = False) raises:
+        if not path.startswith("/") or "?" in path or "#" in path or path in self.routes:
+            raise Error("Invalid or duplicate route: ", path)
+        _ = Negotiation(subprotocols).offer()
+        self.routes[path] = len(self.handlers)
+        self.handlers.append(Route(_dispatch[handler], on_open, on_close, check_request, subprotocols.copy(), compression))
+
+    def resolve(self, path: String) raises -> Int:
+        if path in self.routes:
+            return self.routes[path]
+        return self.fallback
+
+    def handshake(self, mut protocol: ServerProtocol, request: HTTPRequest) raises -> Tuple[Int, HTTPResponse]:
+        """Resolve the route and prepare an HTTP response without any socket I/O."""
+        var path = request.uri.path
+        var route = self.resolve(path)
+        if route >= 0:
+            protocol.negotiation.protocols = self.handlers[route].subprotocols.copy()
+            protocol.negotiation.compression = self.handlers[route].compression
+        var response = protocol.accept(request)
+        if response.status_code == 101:
+            if route < 0:
+                response = protocol.reject(404, "Not Found", "Unknown WebSocket route")
+            elif self.handlers[route].check_request:
+                var rejection = self.handlers[route].check_request.value()(request)
+                if rejection:
+                    if rejection.value().status_code < 300:
+                        raise Error("Request validation must return a rejection or None")
+                    response = rejection.take()
+        return (route, response^)
+
+
+struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
+    """Run an independent reactor per worker with a shared queue budget."""
     var host: String
     var port: Int
     var max_request_body_size: Int
@@ -199,7 +300,11 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
     var origins: Optional[List[String]]
     var ln: Transport
     var clients: Dict[UInt64, WSConnection]
-    var client_ids: List[UInt64]
+    var router: Router
+    var budget: QueueBudget
+    var _deadlines: Deadlines
+    var _ready: List[UInt64]
+    var _handshakes: Int
     var next_id: UInt64
     var accept_paused_until: Int
     var running: Bool
@@ -222,7 +327,31 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
     var io_backend: String
     var io_uring_entries: Int
 
-    def __init__(out self, host: String, port: Int, max_request_body_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, max_connections: Int = 1024, max_pending_bytes: Int = 20971520, handshake_timeout_ms: Int = 10000, idle_timeout_ms: Int = 60000, close_timeout_ms: Int = 5000, origins: Optional[List[String]] = None, *, worker_count: Int = 1, cpu_affinity: Bool = False, affinity_strict: Bool = True, task_queue_capacity: Int = 1024, shutdown_timeout_ms: Int = 5000, startup_timeout_ms: Int = 10000, backlog: Int = 128, tls: Optional[TLSServerConfig] = None, tls_handshake_timeout_ms: Int = 10000, max_tls_handshakes: Int = 128, io_backend: String = "epoll", io_uring_entries: Int = 256) raises:
+    def __init__(
+        out self, host: String, port: Int,
+        max_request_body_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE,
+        max_connections: Int = 1024,
+        max_pending_bytes: Int = 20971520,
+        handshake_timeout_ms: Int = 10000,
+        idle_timeout_ms: Int = 60000,
+        close_timeout_ms: Int = 5000,
+        origins: Optional[List[String]] = None,
+        *,
+        worker_count: Int = 1,
+        cpu_affinity: Bool = False,
+        affinity_strict: Bool = True,
+        task_queue_capacity: Int = 1024,
+        shutdown_timeout_ms: Int = 5000,
+        startup_timeout_ms: Int = 10000,
+        backlog: Int = 128,
+        tls: Optional[TLSServerConfig] = None,
+        tls_handshake_timeout_ms: Int = 10000,
+        max_tls_handshakes: Int = 128,
+        io_backend: String = "epoll",
+        io_uring_entries: Int = 256,
+        router: Optional[Router] = None,
+        max_queue_bytes: Int = DEFAULT_QUEUE_BYTES,
+    ) raises:
         if io_backend not in ("epoll", "io_uring", "auto") or io_uring_entries < 2 or io_uring_entries > 32768:
             raise Error("Invalid io_uring configuration")
         if io_backend != "epoll" and max_connections > 32768:
@@ -231,7 +360,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
             raise Error("Invalid TLS limits")
         if worker_count < 0 or task_queue_capacity < 1 or shutdown_timeout_ms < 1 or startup_timeout_ms < 1 or backlog < 1:
             raise Error("Invalid worker configuration")
-        if max_request_body_size < 1 or max_connections < 1 or max_pending_bytes < 256 or handshake_timeout_ms < 1 or idle_timeout_ms < 1 or close_timeout_ms < 1:
+        if max_queue_bytes < 256 or max_request_body_size < 1 or max_connections < 1 or max_pending_bytes < 256 or handshake_timeout_ms < 1 or idle_timeout_ms < 1 or close_timeout_ms < 1:
             raise Error("Invalid server limits")
         self.host = host
         self.port = port
@@ -244,7 +373,17 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
         self.origins = origins.copy()
         self.ln = Transport()
         self.clients = Dict[UInt64, WSConnection]()
-        self.client_ids = List[UInt64]()
+        var routes = Router()
+        if router:
+            routes = router.value().copy()
+        else:
+            routes.fallback = 0
+            routes.handlers.append(Route(_dispatch[Self.handler], None, None, None, List[String](), False))
+        self.router = routes^
+        self.budget = QueueBudget(max_queue_bytes)
+        self._deadlines = Deadlines()
+        self._ready = List[UInt64]()
+        self._handshakes = 0
         self.next_id = 1
         self.accept_paused_until = 0
         self.running = False
@@ -273,6 +412,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
     def run_worker(mut self, group: ArcPointer[GroupControl], worker: Int, cpu: Int) raises:
         """Initialize and run local resources exclusively on a native worker."""
         self._control = group.copy()
+        self.budget = group.ptr()[].budget.copy()
         self._worker_id = worker
         self._is_worker = True
         set_current_thread_name(String("mojolt-", worker))
@@ -306,7 +446,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
             if self._control.value().ptr()[].worker_handle(0).snapshot()[0] >= 2:
                 self._control = None
         if not self._control:
-            self._control = ArcPointer(GroupControl(1, self.task_queue_capacity, self.max_request_body_size))
+            self._control = ArcPointer(GroupControl(1, self.task_queue_capacity, self.max_request_body_size, self.budget))
         return ServerHandle(self._control.value())
 
     def _init_tls(mut self) raises:
@@ -327,7 +467,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
             self._init_tls()
             if self._control:
                 if self._control.value().ptr()[].worker_handle(0).snapshot()[0] >= 2:
-                    self._control = ArcPointer(GroupControl(1, self.task_queue_capacity, self.max_request_body_size))
+                    self._control = ArcPointer(GroupControl(1, self.task_queue_capacity, self.max_request_body_size, self.budget))
             self.ln.listen(self.host, self.port, backlog=self.backlog)
             self.port = self.ln.port()
             return
@@ -351,10 +491,10 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                     shutdown_timeout_ms=self.shutdown_timeout_ms, backlog=self.backlog,
                     tls=self.tls, tls_handshake_timeout_ms=self.tls_handshake_timeout_ms,
                     max_tls_handshakes=self.max_tls_handshakes,
-                    io_backend=self.io_backend, io_uring_entries=self.io_uring_entries,
+                    router=self.router.copy(), io_backend=self.io_backend, io_uring_entries=self.io_uring_entries,
                 ))
                 cpus.append(available[i % len(available)] if self.cpu_affinity else -1)
-            var manager = WorkerManager(count, self.task_queue_capacity, self.max_request_body_size, self.startup_timeout_ms)
+            var manager = WorkerManager(count, self.task_queue_capacity, self.max_request_body_size, self.startup_timeout_ms, self.budget)
             manager.start(reactors^, cpus)
             self._control = manager.group.copy()
             self._workers = manager^
@@ -398,31 +538,52 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
         self._stopping_deadline = now_ms() + self.shutdown_timeout_ms
         self.accept_paused_until = 0
         self.ln.close()
-        for id in self.client_ids:
+        var ids = List[UInt64]()
+        for entry in self._deadlines.heap:
+            ids.append(entry.id)
+        for id in ids:
             ref client = self.clients[id]
             try:
                 client.close(1001, "Server shutdown")
                 client.flush()
-                Self._watch(client, poller, id)
             except error:
                 logger.debug("Connection close failed: ", error)
                 client.abort()
+            self._update(poller, id)
 
-    @staticmethod
-    def _watch(mut client: WSConnection, poller: Poller, id: UInt64) raises:
-        """Маска готовности определяется текущей операцией TLS, включая установление соединения."""
+    def _remove(mut self, poller: Poller, id: UInt64) raises:
+        poller.forget(id)
+        self._deadlines.remove(id)
+        var client = self.clients.pop(id)
+        if client.tls_ready_at == 0:
+            self._handshakes -= 1
+        client.abort()
+        client._notify_close(self.router)
+
+    def _update(mut self, poller: Poller, id: UInt64) raises:
+        ref client = self.clients[id]
         if client.conn.is_closed():
-            poller.forget(id)
+            self._remove(poller, id)
             return
+        var deadline = client.last_activity + self.idle_timeout_ms
+        if client.tls_ready_at == 0:
+            deadline = client.accepted_at + self.tls_handshake_timeout_ms
+        elif client.closing_at > 0:
+            deadline = client.closing_at + self.close_timeout_ms
+        elif client.protocol.get_state() == CONNECTING:
+            deadline = client.tls_ready_at + self.handshake_timeout_ms
+        self._deadlines.schedule(id, deadline)
+        if not client._local_ready and client.conn.tls_ready() and not client.conn.tls_closing() and client.conn.write_wait() != 4 and client.conn.read_wait() != 4 and client.conn.pending_plaintext() > 0:
+            self._ready.append(id)
+            client._local_ready = True
         var mask = client.conn.interest(client.pending() > 0)
         if mask != client._watch_mask:
             poller.watch_mask(3, client.conn.fd, id, mask)
             client._watch_mask = mask
 
     @staticmethod
-    def _service(mut client: WSConnection, mut buffer: Bytes, flags: UInt32, tls_timeout_ms: Int, handshake_timeout_ms: Int) raises:
-        """Продолжить операцию на её воркере и сохранить признак локально доступной работы."""
-        client._local_ready = False
+    def _service(router: Router, mut client: WSConnection, mut buffer: Bytes, flags: UInt32, tls_timeout_ms: Int, handshake_timeout_ms: Int) raises:
+        """Resume the pending operation on the owning worker."""
         if client.conn.is_closed():
             return
         if not client.conn.tls_ready():
@@ -447,18 +608,14 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
         if client.conn.read_wait() == 4:
             if flags & 4 == 0:
                 return
-            Self._read(client, buffer)
+            Self._read(router, client, buffer)
         elif flags & (1 | 8192 | 16) != 0 or client.conn.pending_plaintext() > 0:
-            Self._read(client, buffer)
+            Self._read(router, client, buffer)
         if opening and now_ms() - client.tls_ready_at >= handshake_timeout_ms:
             raise Error("WebSocket handshake timeout")
         if not client.conn.is_closed():
             client.collect()
             client.flush(flags)
-            client._local_ready = (
-                not client.conn.is_closed() and not client.conn.tls_closing()
-                and client.conn.write_wait() != 4 and client.conn.pending_plaintext() > 0
-            )
 
     def _tasks(mut self, poller: Poller, mut batch: List[Task]) raises:
         """Apply a bounded batch after releasing the producer mutex."""
@@ -466,118 +623,102 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
         if control.take_batch(batch):
             self._begin_shutdown(poller)
             return
+        if control.storage.ptr()[].take_reload() and self.tls:
+            try:
+                var replacement = TLSContext.server(self.tls.value())
+                self._tls_context = replacement^
+            except error:
+                logger.warn("Keeping previous TLS certificates: ", error)
         for i in range(len(batch)):
             ref task = batch[i]
             var id = task.connection.value
             if id not in self.clients or self._stopping_deadline > 0:
+                task.payload = Bytes()
+                task.reservation = None
                 continue
             ref client = self.clients[id]
             if client.protocol.get_state() != OPEN:
                 continue
             try:
-                if task.kind == TASK_TEXT:
-                    send_text(client.protocol, task.payload)
+                if task.kind == TASK_TEXT or task.kind == TASK_BINARY:
+                    if task.kind == TASK_TEXT:
+                        send_text(client.protocol, task.payload)
+                    else:
+                        send_binary(client.protocol, task.payload)
+                    # Transfer ownership to the wire queue before charging its capacity.
+                    task.payload = Bytes()
+                    task.reservation = None
                     client.collect()
-                elif task.kind == TASK_BINARY:
-                    client.send_binary(task.payload)
                 elif task.kind == TASK_CLOSE:
+                    task.reservation = None
                     client.close(task.code, task.reason)
                 client.flush()
-                Self._watch(client, poller, id)
             except error:
                 logger.debug("Worker command failed: ", error)
                 client.abort()
+            self._update(poller, id)
         batch.clear()
+
+    def _dispatch_ready(mut self, poller: Poller, mut buffer: Bytes, id: UInt64, flags: UInt32) raises:
+        if id not in self.clients:
+            return
+        ref client = self.clients[id]
+        if flags == 0:
+            client._local_ready = False
+        var opening_tls = client.tls_ready_at == 0
+        try:
+            Self._service(self.router, client, buffer, flags, self.tls_handshake_timeout_ms, self.handshake_timeout_ms)
+            if flags & 8 != 0:
+                client.abort()
+        except error:
+            logger.debug("Connection failed: ", error)
+            client.abort()
+        if opening_tls and client.tls_ready_at != 0:
+            self._handshakes -= 1
+        var stop = client._shutdown_requested
+        self._update(poller, id)
+        if stop:
+            self._begin_shutdown(poller)
 
     def _loop(mut self, mut poller: Poller) raises:
         var batch = List[Task](capacity=self.task_queue_capacity if self._control else 0)
         var read_buffer = Bytes(capacity=DEFAULT_BUFFER_SIZE)
+        var local = List[UInt64]()
         while self.running:
-            if self.accept_paused_until > 0 and now_ms() >= self.accept_paused_until:
+            var now = now_ms()
+            if self._stopping_deadline and (not self.clients or now >= self._stopping_deadline):
+                break
+            if self.accept_paused_until and now >= self.accept_paused_until:
                 poller.watch(1, self.ln.fd, 0)
                 self.accept_paused_until = 0
-            # Буфер OpenSSL может содержать данные без нового события готовности от ядра.
-            var local = List[UInt64]()
-            for id in self.client_ids:
-                if self.clients[id]._local_ready:
-                    local.append(id)
-                    self.clients[id]._local_ready = False
-            var wait_ms = 0 if local else 100
-            if self._stopping_deadline > 0:
-                wait_ms = min(wait_ms, max(0, self._stopping_deadline - now_ms()))
-            var count = poller.wait(wait_ms)
+            while self._deadlines.heap and self._deadlines.heap[0].time <= now:
+                var expired = self._deadlines.heap[0].id
+                self._remove(poller, expired)
+            if self._stopping_deadline and not self.clients:
+                break
+            var until = now + 2147483647
+            if self._deadlines.heap:
+                until = min(until, self._deadlines.heap[0].time)
+            if self.accept_paused_until:
+                until = min(until, self.accept_paused_until)
+            if self._stopping_deadline:
+                until = min(until, self._stopping_deadline)
+            swap(local, self._ready)
+            var count = poller.wait(0 if local else max(0, until - now_ms()))
             for i in range(count):
                 var id = poller.ids[i]
-                var flags = poller.flags[i]
                 if id == WAKE_ID:
                     self._tasks(poller, batch)
-                    continue
-                if id == 0:
-                    if self._stopping_deadline == 0:
+                elif id == 0:
+                    if not self._stopping_deadline:
                         self._accept(poller)
-                    continue
-                if id not in self.clients:
-                    continue
-                ref client = self.clients[id]
-                try:
-                    Self._service(client, read_buffer, flags, self.tls_handshake_timeout_ms, self.handshake_timeout_ms)
-                    if flags & 8 != 0:
-                        client.abort()
-                except error:
-                    # A queue, network or parser failure belongs to this client.
-                    logger.debug("Connection failed: ", error)
-                    client.abort()
-                var stop_requested = client._shutdown_requested
-                Self._watch(client, poller, id)
-                if stop_requested:
-                    self._begin_shutdown(poller)
+                else:
+                    self._dispatch_ready(poller, read_buffer, id, poller.flags[i])
             for id in local:
-                if id not in self.clients:
-                    continue
-                ref client = self.clients[id]
-                try:
-                    Self._service(client, read_buffer, 0, self.tls_handshake_timeout_ms, self.handshake_timeout_ms)
-                    Self._watch(client, poller, id)
-                except error:
-                    logger.debug("Buffered TLS data failed: ", error)
-                    client.abort()
-                if client._shutdown_requested:
-                    self._begin_shutdown(poller)
-            var now = now_ms()
-            var retained = 0
-            for i in range(len(self.client_ids)):
-                var id = self.client_ids[i]
-                ref client = self.clients[id]
-                var timeout = client.conn.is_closed()
-                if self._stopping_deadline > 0:
-                    timeout = timeout or now >= self._stopping_deadline
-                if client.tls_ready_at == 0:
-                    timeout = timeout or now - client.accepted_at >= self.tls_handshake_timeout_ms
-                elif client.protocol.get_state() == CONNECTING:
-                    timeout = timeout or now - client.tls_ready_at >= self.handshake_timeout_ms
-                elif client.closing_at > 0:
-                    timeout = timeout or now - client.closing_at >= self.close_timeout_ms
-                else:
-                    timeout = timeout or now - client.last_activity >= self.idle_timeout_ms
-                if timeout:
-                    poller.forget(id)
-                    # Closing the sole descriptor removes it from epoll.
-                    var removed = self.clients.pop(id)
-                    removed.abort()
-                else:
-                    self.client_ids[retained] = id
-                    retained += 1
-            # Compact in place while preserving order and allocated capacity.
-            self.client_ids.resize(retained, fill=UInt64(0))
-            if self._stopping_deadline > 0 and not self.client_ids:
-                self.running = False
+                self._dispatch_ready(poller, read_buffer, id, 0)
+            local.clear()
 
     def _accept(mut self, poller: Poller) raises:
-        var handshakes = 0
-        if self._tls_context:
-            for id in self.client_ids:
-                if self.clients[id].tls_ready_at == 0 and not self.clients[id].conn.is_closed():
-                    handshakes += 1
         # Bound accept work as well as read/write work in each reactor turn.
         for _ in range(64):
             var fd: Int32
@@ -593,7 +734,7 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
             if fd == -2:
                 return
             var conn = Transport(fd)
-            if len(self.clients) >= self.max_connections or (self._tls_context and handshakes >= self.max_tls_handshakes):
+            if len(self.clients) >= self.max_connections or (self._tls_context and self._handshakes >= self.max_tls_handshakes):
                 conn.close()
                 continue
             if self.next_id >= WAKE_ID:
@@ -603,14 +744,14 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
             if self._tls_context:
                 try:
                     conn.start_tls(self._tls_context.value())
-                    handshakes += 1
+                    self._handshakes += 1
                 except error:
                     logger.debug("TLS session creation failed: ", error)
                     conn.close()
                     continue
             poller.watch_mask(1, fd, id, conn.interest())
-            self.client_ids.append(id)
-            self.clients[id] = WSConnection(conn^, ServerProtocol(self.origins, max_size=self.max_request_body_size), self.max_pending_bytes, self.close_timeout_ms)
+            self.clients[id] = WSConnection(conn^, ServerProtocol(self.origins, max_size=self.max_request_body_size), self.max_pending_bytes, self.close_timeout_ms, self.budget)
+            self._update(poller, id)
             self.clients[id]._identifier = ConnectionId(self._worker_id, id, 0)
             if self._control:
                 var group = self._control.value()
@@ -618,9 +759,29 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 self.clients[id]._server = ServerHandle(group)
 
     @staticmethod
-    def _read(mut client: WSConnection, mut buffer: Bytes) raises:
+    def _upgrade(router: Router, mut client: WSConnection) raises:
+        var request = parse_handshake(client.protocol)
+        if not request:
+            return
+        _ = client.protocol.events_received()
+        var result = router.handshake(client.protocol, request.value())
+        var route = result[0]
+        ref response = result[1]
+        client.protocol.send_response(response)
+        client.collect(handshake=True)
+        if response.status_code == 101:
+            client.path = request.value().uri.path
+            client.query_string = request.value().uri.query_string
+            client.subprotocol = client.protocol.negotiation.selected
+            var callback = router.handlers[route].on_open
+            client._route = route
+            if callback:
+                callback.value()(client)
+
+    @staticmethod
+    def _read(router: Router, mut client: WSConnection, mut buffer: Bytes) raises:
         for _ in range(4):
-            if client.conn.write_wait() == 4:
+            if client.conn.write_wait() == 4 or client.close_after_write:
                 return
             var count = client.conn.try_read(buffer)
             if count == -2:
@@ -631,57 +792,45 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 client.collect()
                 return
             client.last_activity = now_ms()
-            try:
-                receive_data(client.protocol, buffer)
-            except error:
-                if client.protocol.get_state() == CONNECTING:
-                    var response = client.protocol.reject(400, "Bad Request", "Invalid WebSocket handshake")
-                    client.protocol.send_response(response)
+            MessageStream.feed(client.protocol, buffer)
+            if client.protocol.get_state() == CONNECTING:
+                try:
+                    Self._upgrade(router, client)
+                except error:
+                    if client.protocol.get_state() == OPEN:
+                        fail(client.protocol, 1011, "Open handler failed")
+                    elif not client.protocol.get_eof_sent():
+                        var response = client.protocol.reject(400, "Bad Request", "Invalid WebSocket handshake")
+                        client.protocol.send_response(response)
                     client.collect()
                     return
-                raise error
-            if client.protocol.get_state() == CONNECTING:
-                var requests = client.protocol.events_received()
-                if len(requests) == 0:
+            # Dispatch before consuming the next frame, which may be Close.
+            while client.protocol.get_state() != CONNECTING and not client.conn.is_closed():
+                var frame = client.messages.pull(client.protocol)
+                if not frame:
+                    break
+                if not frame.value().is_data() or client.protocol.get_state() != OPEN:
+                    client.collect()
                     continue
-                var response = client.protocol.accept(requests[0][HTTPRequest])
-                client.protocol.send_response(response)
-                client.collect()
-                if response.status_code != 101:
-                    return
-                # TCP may deliver the HTTP request and the first frame together.
-                receive_data(client.protocol, Bytes())
-            var events = client.protocol.events_received()
-            if client.protocol.get_parser_exc():
-                client.collect()
-                return
-            for event in events:
-                if not event.isa[Frame]() or not event[Frame].is_data():
-                    continue
-                if event[Frame].opcode != OpCode.OP_CONT:
-                    client.message_opcode = event[Frame].opcode
-                client.message.extend(event[Frame].data[:])
-                if event[Frame].fin:
-                    # Detach the payload for the callback, then reuse its allocation.
-                    var message = client.message^
-                    client.message = Bytes()
-                    try:
-                        Self.handler(client, message[:])
-                    except error:
-                        logger.debug("Handler failed: ", error)
-                        if client.protocol.get_state() == OPEN:
-                            fail(client.protocol, 1011, "Handler failed")
-                        else:
-                            client.close_after_write = True
-                    # Avoid retaining peak allocations after large messages.
-                    if len(message) <= DEFAULT_BUFFER_SIZE:
-                        client.message = message^
-                    client.message.clear()
-                    if client.protocol.get_state() != OPEN or client.conn.is_closed():
-                        client.collect()
-                        return
+                _ = client._input.resize(0)
+                var handler = router.handlers[client._route].handler
+                try:
+                    handler(client, frame.value().data)
+                except error:
+                    logger.debug("Handler failed: ", error)
+                    if client.protocol.get_state() == OPEN:
+                        fail(client.protocol, 1011, "Handler failed")
+                    break
+            compact_input(client.protocol)
+            var held = client.messages.partial.capacity() + client.protocol.negotiation.compressed.capacity()
+            if client.protocol.reader.buffer:
+                held += client.protocol.reader.buffer.capacity()
+            else:
+                client.protocol.reader.buffer = Bytes()
+            if not client._input.resize(held):
+                raise Error("Server input queue budget exceeded")
             client.collect()
-            if client.close_after_write:
+            if client.close_after_write or client.conn.is_closed():
                 return
 
     def address(self) -> String:
@@ -705,9 +854,19 @@ struct Server[handler: ConnHandler](Movable, WorkerReactor):
                 logger.error("Could not join server workers: ", error)
                 external_call["abort", NoneType]()
         self.running = False
+        for entry in self._deadlines.heap:
+            try:
+                ref client = self.clients[entry.id]
+                client.abort()
+                client._notify_close(self.router)
+            except error:
+                logger.error("Missing connection: ", error)
         self.clients.clear()
         self._tls_context = None
-        self.client_ids.clear()
+        self._deadlines.heap.clear()
+        self._deadlines.positions.clear()
+        self._ready.clear()
+        self._handshakes = 0
         self.ln.close()
         if self._control and not self._is_worker:
             try:

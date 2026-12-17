@@ -10,6 +10,8 @@ from mojolt.websockets.treading.thread import (
     ThreadContext,
     available_cpus,
 )
+from mojolt.websockets.treading.budget import QueueBudget
+from mojolt.websockets.sync.deadlines import Deadlines
 from mojolt.websockets.treading.notification import Notification
 from mojolt.websockets.treading.task_queue import (
     WorkerControl,
@@ -312,8 +314,43 @@ def test_managing_server_lifecycle_state() raises:
     assert_false(server.running)
 
 
+def test_shared_budget_survives_queue_swap() raises:
+    var budget = QueueBudget(64)
+    var group = ArcPointer(GroupControl(2, 8, 64, budget))
+    var handle = ServerHandle(group)
+    var first = ConnectionId(0, 1, group.ptr()[].epoch)
+    var second = ConnectionId(1, 1, group.ptr()[].epoch)
+    assert_true(handle.send_binary(first, Bytes(length=64, fill=42)))
+    var batch = List[Task]()
+    assert_false(group.ptr()[].worker_handle(0).take_batch(batch))
+    assert_equal(budget.used(), 64)
+    assert_false(handle.send_text(second, "no space"))
+    batch.clear()
+    assert_equal(budget.used(), 0)
+    assert_true(handle.send_binary(second, Bytes(length=64, fill=1)))
+    group.ptr()[].worker_handle(1).finish()
+    assert_equal(budget.used(), 0)
+
+
+def test_indexed_deadlines_remove_and_reschedule() raises:
+    var deadlines = Deadlines()
+    for i in range(500):
+        deadlines.schedule(UInt64(i), 500 - i)
+    for i in range(500):
+        deadlines.schedule(UInt64(i), i)
+    assert_equal(len(deadlines.heap), 500)
+    for i in range(0, 500, 2):
+        deadlines.remove(UInt64(i))
+    for i in range(1, 500, 2):
+        assert_equal(deadlines.heap[0].id, UInt64(i))
+        deadlines.remove(UInt64(i))
+    assert_equal(len(deadlines.positions), 0)
+
+
 def main() raises:
     var tests: List[Tuple[String, def() raises thin -> None]] = [
+        ("test_shared_budget_survives_queue_swap", test_shared_budget_survives_queue_swap),
+        ("test_indexed_deadlines_remove_and_reschedule", test_indexed_deadlines_remove_and_reschedule),
         ("test_queue_capacity_and_shutdown", test_queue_capacity_and_shutdown),
         (
             "test_multiple_producers_and_ordering",

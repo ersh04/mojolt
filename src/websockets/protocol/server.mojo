@@ -10,6 +10,7 @@ copied as a side effect of copying this purely in-memory protocol state.
 # https://github.com/msaelices/mojo-websockets/blob/main/LICENSE
 from mojolt.websockets.aliases import CPointer
 from std.memory import Pointer
+from mojolt.websockets.utils.uri import URI
 from mojolt.websockets.utils.utf8 import UTF8Validator
 from std.base64 import b64encode
 from std.collections import Optional
@@ -29,6 +30,7 @@ from mojolt.websockets.http import (
     HTTPResponse,
 )
 from mojolt.websockets.frames import Frame, Close
+from mojolt.websockets.protocol.negotiation import Negotiation, DEFLATE, supports_deflate, protocol_list
 from mojolt.websockets.logger import logger
 from mojolt.websockets.streams import StreamReader
 from mojolt.websockets.utils.bytes import b64decode, gen_mask, str_to_bytes
@@ -59,6 +61,7 @@ struct ServerProtocol(Copyable, Movable, Protocol):
     comptime side = SERVER
 
     var origins: Optional[List[String]]
+    var negotiation: Negotiation
     var reader: StreamReader
     var events: List[Event]
     var writes: Bytes
@@ -83,11 +86,12 @@ struct ServerProtocol(Copyable, Movable, Protocol):
     var eof_sent: Bool
     var discard_sent: Bool
 
-    def __init__(out self, origins: Optional[List[String]] = None, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, max_header_size: Int = 65536):
+    def __init__(out self, origins: Optional[List[String]] = None, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, max_header_size: Int = 65536, *, subprotocols: List[String] = List[String](), compression: Bool = False):
         self.origins = origins.copy()
+        self.negotiation = Negotiation(subprotocols, compression)
         self.reader = StreamReader()
         self.events = List[Event]()
-        self.writes = Bytes(capacity=DEFAULT_BUFFER_SIZE)
+        self.writes = Bytes()
         self.state = CONNECTING
         self.expect_cont_frame = False
         self.parser_exc = None
@@ -113,6 +117,7 @@ struct ServerProtocol(Copyable, Movable, Protocol):
         self.origins = copy.origins.copy()
 
         # Preserve unread bytes, queued events and pending output in a copy.
+        self.negotiation = copy.negotiation.copy()
         self.reader = copy.reader.copy()
         self.events = copy.events.copy()
         self.writes = copy.writes.copy()
@@ -314,6 +319,10 @@ struct ServerProtocol(Copyable, Movable, Protocol):
                 raise Error("InvalidHTTP: expected GET HTTP/1.1")
             if "Host" not in request.headers or not request.headers["Host"]:
                 raise Error("InvalidHeader: missing Host")
+            var host = request.headers["Host"]
+            if "@" in host or "/" in host or "?" in host or "," in host:
+                raise Error("InvalidHeader: Host")
+            _ = URI.parse("http://" + host)
             if "Transfer-Encoding" in request.headers or request.headers.content_length() != 0:
                 raise Error("InvalidHTTP: handshake body is not supported")
             if "Upgrade" not in request.headers:
@@ -322,7 +331,6 @@ struct ServerProtocol(Copyable, Movable, Protocol):
                 )
 
             if "Connection" not in request.headers:
-                # This should return a 426 status code (Upgrade Required) not a 400
                 raise Error(
                     'Request headers do not contain an "connection" header'
                 )
@@ -330,7 +338,7 @@ struct ServerProtocol(Copyable, Movable, Protocol):
             if not has_token(request.headers["connection"], "upgrade"):
                 raise Error('Request "connection" header is not "upgrade"')
 
-            if request.headers["upgrade"].lower() != "websocket":
+            if not has_token(request.headers["upgrade"], "websocket"):
                 raise Error('Request "upgrade" header is not "websocket"')
 
             if "Sec-WebSocket-Key" not in request.headers:
@@ -340,9 +348,10 @@ struct ServerProtocol(Copyable, Movable, Protocol):
                 raise Error('Missing "Sec-WebSocket-Version" header.')
 
             if request.headers["Sec-WebSocket-Version"] != "13":
-                raise Error(
-                    'Request "Sec-WebSocket-Version" header is not "13"'
-                )
+                var rejection = self.reject[date_func=date_func](400, "Bad Request", "Unsupported WebSocket version")
+                rejection.headers["Sec-WebSocket-Version"] = "13"
+                self.set_handshake_exc(Error("Unsupported WebSocket version"))
+                return rejection^
 
             if self.origins is not None and "Origin" not in request.headers:
                 raise Error('Missing "Origin" header.')
@@ -353,14 +362,23 @@ struct ServerProtocol(Copyable, Movable, Protocol):
                         'Invalid "Origin" header: ' + request.headers["Origin"]
                     )
 
-            # Validate the base64 encoded Sec-WebSocket-Key
+            if "Sec-WebSocket-Protocol" in request.headers:
+                var offered = protocol_list(request.headers["Sec-WebSocket-Protocol"])
+                for name in self.negotiation.protocols:
+                    if name in offered:
+                        self.negotiation.selected = name
+                        break
+            if "Sec-WebSocket-Extensions" in request.headers:
+                var compatible = supports_deflate(request.headers["Sec-WebSocket-Extensions"], False)
+                self.negotiation.active = self.negotiation.compression and compatible
+
+            # The decoded key must contain exactly 16 bytes.
             var decoded_key = b64decode[validate=True](
                 request.headers["Sec-WebSocket-Key"]
             )
             if len(decoded_key) != 16:
                 raise Error("Sec-WebSocket-Key must decode to 16 bytes")
         except exc:
-            # TODO: Handle specific exceptions with different status codes.
             self.set_handshake_exc(exc)
             var body = String(exc)
             var status_code = 400
@@ -376,8 +394,11 @@ struct ServerProtocol(Copyable, Movable, Protocol):
             Header("Upgrade", "websocket"),
             Header("Connection", "Upgrade"),
             Header("Sec-WebSocket-Accept", accept_encoded),
-            # Header("Sec-WebSocket-Extensions", '""'),
         )
+        if self.negotiation.selected:
+            headers["Sec-WebSocket-Protocol"] = self.negotiation.selected
+        if self.negotiation.active:
+            headers["Sec-WebSocket-Extensions"] = DEFLATE
 
         return HTTPResponse(101, "Switching Protocols", headers, Bytes())
 
@@ -389,13 +410,11 @@ struct ServerProtocol(Copyable, Movable, Protocol):
             response: WebSocket handshake response event to send.
 
         """
+        if self.state != CONNECTING or self.discard_sent:
+            raise Error("InvalidState: response already sent")
         self.write_data(encode(response.copy()))
 
         if response.status_code == 101:
-            if self.get_state() != CONNECTING:
-                raise Error(
-                    "InvalidState: connection is not in CONNECTING state"
-                )
             self.set_state(OPEN)
         else:
             # handshake_exc may be already set if accept() encountered an error.
@@ -406,8 +425,7 @@ struct ServerProtocol(Copyable, Movable, Protocol):
 
             send_eof(self)
             discard(self)
-            # Equivalent to the next(self.parser) in the Python implementation
-            _ = parse_buffer(self)
+
 
     def reject[
         date_func: def() thin -> String = get_date_timestamp,
@@ -434,6 +452,12 @@ struct ServerProtocol(Copyable, Movable, Protocol):
         return HTTPResponse(
             status_code, status_text, headers, str_to_bytes(body)
         )
+
+    def compression_active(self) -> Bool:
+        return self.negotiation.active
+
+    def decode_frame(mut self, mut frame: Frame) raises:
+        self.negotiation.decode(frame, self.remaining_size())
 
     def remaining_size(self) -> Int:
         return self.max_size - self.curr_size.value() if self.curr_size else self.max_size

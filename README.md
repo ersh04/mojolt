@@ -6,13 +6,13 @@
 
 Mojolt **1.2.0** is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.2.0 on Linux**.
 
-It provides a synchronous client, a server built around nonblocking sockets and `epoll`, and a separate protocol implementation that can be tested without a network connection. The server delivers complete messages to your handler and supports both a direct single-threaded reactor and independent worker reactors.
+Mojolt provides a blocking client, a callback-based asynchronous client, and a server with path-based WebSocket routing. Both clients and the server use the same transport-independent message stream. The server runs on the calling thread or a group of independent worker threads.
 
 Both the project and the public Mojo package are named `mojolt`. The WebSocket source code lives in `src/websockets` and is imported as `mojolt.websockets`.
 
 ## Build and run
 
-Requirements: Linux, Mojo 1.2.0, a C compiler with system headers and POSIX threads, Python 3.14 or later, and `uv`. No additional third-party dependencies are required for workers, synchronization, or notifications.
+Build with Linux, Mojo 1.2.0, a C compiler with system headers and POSIX threads, zlib development files (`zlib1g-dev` on Ubuntu), Python 3.14 or later, and `uv`. No additional third-party dependencies are required for workers, synchronization, or notifications.
 
 ```sh
 uv sync --locked
@@ -193,7 +193,7 @@ The `.mojoc` location follows the official [Mojo packaging guide](https://mojola
 so installed imports do not require `-I`. The package pins `mojo-compiler` to
 **exactly 1.2.0** and declares the glibc floor. Precompiled files are tied to
 their compiler version; see [`mojo precompile`](https://mojolang.org/docs/cli/precompile/).
-No application-level runtime libraries are added. Pixi, rattler-build, Python,
+The native bridge links against zlib. Pixi, rattler-build, Python,
 and the native compiler are development/build tools; Mojo and its existing SDK
 runtime dependencies remain required.
 
@@ -228,7 +228,7 @@ platforms = [{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34"
 mojolt = { version = "==1.2.0", channel = "file:///absolute/path/to/mojolt/output" }
 
 [tasks]
-build = 'mojo build app.mojo -Xlinker "$CONDA_PREFIX/lib/mojolt/transport.o" -o app'
+build = 'mojo build app.mojo -Xlinker "$CONDA_PREFIX/lib/mojolt/transport.o" -Xlinker -lz -o app'
 start = "./app"
 ```
 
@@ -251,8 +251,7 @@ does not need that variable to be set. For the equivalent static link, replace
 ### Native linking contract
 
 Native calls remain direct `external_call` calls. Importing `.mojoc` does not
-supply the C bridge to the application linker; one explicit native input is
-required. The negative compilation test runs with inherited compiler settings
+supply the C bridge to the application linker. Pass the object or archive followed by `-Xlinker -lz`. The negative compilation test runs with inherited compiler settings
 removed, and confirms that the package does not auto-link its bridge. Both
 installed forms are tested with standalone single-reactor and
 two-worker WebSocket servers, a Mojo client, binary/text echo, and graceful
@@ -345,12 +344,12 @@ Publication requires an explicitly authorized upstream submission or a
 separately configured upload workflow and channel credentials; none are set up
 by the packaging CI.
 
-## Message handler example
+## Route WebSocket requests
 
 ```mojo
 from std.collections import Span
 from mojolt.websockets.aliases import Bytes
-from mojolt.websockets.sync.server import Server, WSConnection
+from mojolt.websockets.sync.server import Router, Server, WSConnection
 
 
 def echo(mut connection: WSConnection, message: Span[Byte, _]) raises:
@@ -361,21 +360,115 @@ def echo(mut connection: WSConnection, message: Span[Byte, _]) raises:
         connection.send_binary(Bytes(message))
 
 
+def uppercase(mut connection: WSConnection, message: Span[Byte, _]) raises:
+    if connection.is_text():
+        connection.send_text(String(from_utf8=message).upper())
+    else:
+        connection.close(1003, "Expected text")
+
+
 def main() raises:
-    var server = Server[echo]("127.0.0.1", 8765)
+    var router = Router()
+    router.add[echo]("/")
+    router.add[echo]("/echo")
+    router.add[uppercase]("/upper", subprotocols=["upper.v1"], compression=True)
+    var server = Server("127.0.0.1", 8765, router=router^)
     server.serve_forever()
 ```
 
 The handler receives a complete text or binary message, including messages assembled from multiple WebSocket fragments. Use `connection.is_text()` to distinguish the message type and the connection's send methods to reply to that client.
 
+The router matches the exact, case-sensitive path once before Upgrade. Query
+parameters are available as `connection.query_string` and do not participate in
+matching. The handler can also read `connection.path` and `connection.subprotocol`.
+Unknown paths return HTTP 404. Duplicate routes fail at registration. Existing
+`Server[handler](host, port)` callers retain a catch-all route.
+
+Each call to `router.add[handler]` accepts these optional hooks.
+
+| Argument | Signature and behavior |
+| --- | --- |
+| `check_request` | `def(request: HTTPRequest) raises -> Optional[HTTPResponse]` runs after handshake validation. Return `None` to proceed or an HTTP rejection with status 300–599. |
+| `on_open` | `def(mut connection: WSConnection) raises` runs once after queuing HTTP 101, before the first message. |
+| `on_close` | `def(mut connection: WSConnection, code: Int, reason: String) raises` runs once after transport cleanup for an upgraded connection. Code 1005 indicates an empty Close and 1006 indicates no Close was received. |
+
+For a complete example with an authorization check and lifecycle hooks, see
+[the server fixture](tests/server_fixture.mojo).
+
 To build your own application, save it as `your_app.mojo` and run:
 
 ```sh
 uv run python scripts/build.py native package
-uv run mojo build -I build your_app.mojo -Xlinker build/transport.o -o build/your_app
+uv run mojo build -I build your_app.mojo -Xlinker build/transport.o -Xlinker -lz -o build/your_app
 ```
 
-The native bridge combines `native/transport.c`, `native/threading.c`, `native/control.c`, `native/tls.c`, and `native/uring.c` into the existing `build/transport.o` link target. These files wrap Linux socket, epoll, eventfd, opaque POSIX thread/mutex APIs, optional OpenSSL TLS operations, and io_uring readiness notifications. Worker management, task queues, and WebSocket processing remain in Mojo. Applications using the network transport must link the generated `build/transport.o` object file, as shown above.
+The native bridge combines `native/transport.c`, `native/threading.c`, `native/control.c`, `native/tls.c`, `native/deflate.c`, and `native/uring.c` into the existing `build/transport.o` link target. These files wrap Linux socket, epoll, eventfd, opaque POSIX thread/mutex APIs, optional OpenSSL TLS operations, and io_uring readiness notifications. Worker management, task queues, and WebSocket processing remain in Mojo. Applications using the network transport must link the generated `build/transport.o` object file, as shown above.
+
+## Ordered Sans-I/O processing
+
+Use `MessageStream` from `mojolt.websockets.protocol.messages` with an open
+`ServerProtocol` or `ClientProtocol`. Feed each input chunk once with
+`MessageStream.feed(protocol, chunk)`. Call `stream.pull(protocol)` until it
+returns `None`. Each result is one complete text or binary message or a control
+frame. Handle it before the next pull. Drain `protocol.data_to_send()` after
+each step, including when a parse error generates a Close, and flush all output
+before honoring `protocol.get_eof_sent()`. The lower-level `receive_data` and
+`events_received` interface remains available for batch frame inspection.
+
+The stream processes messages in wire order, including when Upgrade, several
+messages and Close arrive in a single read. A Ping between fragments produces
+a Pong without disturbing the current message. After Close the stream
+discards subsequent input. See [RFC 6455 sections 5–7](https://www.rfc-editor.org/rfc/rfc6455.html#section-5).
+
+## Client API
+
+```mojo
+from mojolt.websockets.sync.client import Client
+from mojolt.websockets.utils.bytes import str_to_bytes
+
+
+def main() raises:
+    with Client("ws://127.0.0.1:8765/upper", subprotocols=["upper.v1"],
+                compression=True, reconnect_attempts=3) as client:
+        print(client.subprotocol())
+        client.send_text("hel", fin=False)
+        client.send_continuation(str_to_bytes("lo"), fin=True)
+        print(client.recv_text())
+```
+
+Start fragments with `send_text`, `send_text_bytes` or `send_binary` and
+`fin=False`. Use `send_text_bytes` to split a UTF-8 character between frames.
+Pass `fin=True` on the last continuation. The client callbacks
+`on_open(subprotocol: String)` and `on_close(code: Int, reason: String)` run
+on the I/O thread for each established session.
+
+Reconnects are disabled by default. `reconnect_attempts` enables bounded retries
+on opening and unexpected read failures. The first retry is randomized up to `reconnect_delay_ms`
+(default 250 ms). Later delays double and cap at 30 s. Each attempt uses a new nonce and
+fresh protocol state. Received Close frames and rejected upgrades end the
+session. Previously sent data is never replayed.
+
+For asynchronous use, pass an unopened `Client` and a message callback to
+`AsyncClient` from `mojolt.websockets.async_client`. Its `start()` returns an
+`AsyncHandle` immediately. A dedicated thread handles network I/O and calls
+`def message(handle: AsyncHandle, data: Bytes, is_text: Bool) raises`.
+Use the handle from any thread to queue sends or a graceful `close()`.
+Commands return a Boolean indicating queue admission. `stop()` requests
+shutdown even with a full queue. Retain the owner and call `join()` to wait
+for completion and report errors. Blocking callbacks and ongoing connect or
+write operations delay shutdown. See [the compiled example](tests/async_fixture.mojo).
+
+### Negotiation
+
+The server selects the first configured subprotocol offered by the client.
+An empty string means no protocol was selected. A client rejects unoffered
+selections. Compression defaults to off. With `compression=True` on both
+sides, Mojolt negotiates [permessage-deflate](https://www.rfc-editor.org/rfc/rfc7692.html)
+with independent dictionaries per message. It compresses single-frame
+messages, sends explicit fragments uncompressed, and accepts fragmented
+compressed messages. Incoming wire bytes and decompressed data are each
+limited by the message size setting. Avoid enabling compression for messages
+that combine secrets with attacker-controlled input.
 
 ## Worker architecture
 
@@ -400,11 +493,18 @@ workers are notified and joined before their contexts are released.
 `serve_forever()` then supervises the group and reports worker failures. A worker
 failure stops the other workers instead of silently reducing server capacity.
 
+Each reactor keeps one indexed deadline per connection. Only ready and expired
+connections require work during a normal turn. Buffered TLS plaintext has a
+separate ready list. The io_uring backend indexes live watches and rearms
+only changed or completed slots.
+
 ### Configuration
 
 ```mojo
-var server = Server[echo](
-    "127.0.0.1", 8765,
+var router = Router()
+router.add[echo]("/echo")
+var server = Server(
+    "127.0.0.1", 8765, router=router^,
     worker_count=0,
     cpu_affinity=False,
     affinity_strict=True,
@@ -428,6 +528,13 @@ server.serve_forever()
   does not change the calling thread's affinity.
 - `affinity_strict=True`: an affinity error fails startup and joins the group.
   With `False`, a warning is logged and the worker retains its inherited mask.
+- `max_queue_bytes=67108864` bounds retained queue storage across **all workers**.
+  It charges output buffers, partial input and fragment buffers, mailbox payloads
+  and batches in progress. Pending data reserves 127 bytes for a final Close.
+  The service rejects excess commands and isolates overflowing connections.
+  Per-connection metadata, fixed task slots, temporary codec buffers, socket
+  buffers and OpenSSL allocations are outside this limit.
+- `max_pending_bytes` limits unsent application output on one connection.
 - `task_queue_capacity`: maximum pending commands per worker. Each payload is
   limited by `max_request_body_size`; one additional bounded consumer batch may
   be in progress. Queue capacity does not reserve payload memory in advance.
@@ -513,8 +620,10 @@ interpreter access from worker callbacks is outside this verified contract.
 Select the socket readiness backend when constructing a server:
 
 ```mojo
-var server = Server[echo](
-    "127.0.0.1", 8765,
+var router = Router()
+router.add[echo]("/echo")
+var server = Server(
+    "127.0.0.1", 8765, router=router^,
     worker_count=2,
     io_backend="io_uring",
     io_uring_entries=256,
@@ -622,7 +731,7 @@ uses disabled-backend stubs and has no OpenSSL symbol dependencies. Attempting
 ```mojo
 from std.collections import Span
 from mojolt.websockets.aliases import Bytes
-from mojolt.websockets.sync.server import Server, WSConnection
+from mojolt.websockets.sync.server import Router, Server, WSConnection
 from mojolt.websockets.tls import TLSServerConfig
 
 
@@ -634,8 +743,10 @@ def echo(mut connection: WSConnection, message: Span[Byte, _]) raises:
 
 
 def main() raises:
-    var server = Server[echo](
-        "127.0.0.1", 8765,
+    var router = Router()
+    router.add[echo]("/echo")
+    var server = Server(
+        "127.0.0.1", 8765, router=router^,
         tls=TLSServerConfig("fullchain.pem", "private-key.pem"),
         worker_count=2,
         cpu_affinity=False,
@@ -695,6 +806,23 @@ For a publicly trusted server, omit the client example's CA-file argument. The
 private key remains in the application configuration; it is not included in the
 library package.
 
+### Mutual TLS, SNI and certificate rotation
+
+```mojo
+var tls = TLSServerConfig("default.pem", "default.key", client_ca="clients-ca.pem")
+tls.add_sni("chat.example.org", "chat.pem", "chat.key")
+var client_tls = TLSClientConfig("server-ca.pem", certificate="client.pem", private_key="client.key")
+```
+
+Setting `client_ca` requires a verified client certificate, including on named
+virtual hosts. SNI uses case-insensitive exact DNS names. Unknown or absent
+names use the default certificate. The client still verifies the server.
+After replacing the configured files, call `handle.reload_tls()` on a
+`ServerHandle` obtained before serving. Each worker builds a new context and
+swaps it in for future connections only after all certificates load. A failed
+reload logs an error and retains that worker's previous context. Reload
+requests are asynchronous and can coalesce. Workers switch independently.
+
 ### Nonblocking I/O and lifetime
 
 A TLS handshake runs once for each new TCP connection, before HTTP Upgrade.
@@ -740,7 +868,7 @@ at runtime:
 
 ```sh
 uv run --locked mojo build -I build/tls your_app.mojo \
-  -Xlinker build/tls/transport.o -Xlinker -lssl -Xlinker -lcrypto -o build/tls/your_app
+  -Xlinker build/tls/transport.o -Xlinker -lz -Xlinker -lssl -Xlinker -lcrypto -o build/tls/your_app
 ```
 
 The build script adds these flags for its own executable targets. The generated
@@ -749,7 +877,7 @@ Importing `.mojoc` does not automatically add native or OpenSSL libraries.
 
 ## Current limitations
 
-The native transport supports IPv4 and IPv6 on Linux and optional OpenSSL TLS for clients and servers. Mutual TLS, certificate reloading, and multiple certificates selected by SNI are not implemented. Compression and subprotocol negotiation are not implemented.
+The native transport supports IPv4 and IPv6 on Linux and optional OpenSSL TLS for clients and servers. The asynchronous client uses one native thread per client. Compression supports the no-context-takeover profile with 15-bit windows.
 
 The message handler runs on its owning reactor thread. Long computations, database calls, or other blocking operations delay that worker's other connections. The shutdown deadline bounds network draining after callbacks return; it cannot preempt a blocked callback. Queue commands discarded during stopping are not acknowledged individually. Linux is the supported platform; other operating systems and Python interpreter interop on workers are not validated.
 

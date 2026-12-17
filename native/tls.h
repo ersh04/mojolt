@@ -6,6 +6,7 @@
 int ws_tls_available(void);
 void *ws_tls_context_new(int server, const char *certificate, const char *key,
                          const char *ca_file, const char *ca_path, int minimum, int maximum);
+int ws_tls_add_name(void *root, const char *name, void *child);
 void ws_tls_context_free(void *context);
 void *ws_tls_session_new(void *context, int fd, const char *hostname);
 void ws_tls_session_free(void *session);

@@ -6,7 +6,7 @@ from std.memory import OwnedPointer
 from mojolt.websockets.treading.thread import Thread, ThreadContext
 from mojolt.websockets.treading.task_queue import ServerHandle, ConnectionId
 from mojolt.websockets.aliases import Bytes
-from mojolt.websockets.sync.server import Server, WSConnection
+from mojolt.websockets.sync.server import Router, Server, WSConnection
 
 
 @fieldwise_init
@@ -91,10 +91,13 @@ def main() raises:
     var count = 2
     if len(args) > 2:
         count = Int(String(args[2]))
-    var server = Server[echo](
+    var router = Router()
+    router.add[echo]("/")
+    router.add[echo]("/echo")
+    var server = Server(
         host,
         0,
-        worker_count=count,
+        router=router^, worker_count=count,
         cpu_affinity=len(args) > 3 and String(args[3]) == "pin",
         io_backend=String(args[4]) if len(args) > 4 else "epoll",
         close_timeout_ms=300,

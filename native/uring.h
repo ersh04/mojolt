@@ -2,7 +2,7 @@
 #define MOJOLT_URING_H
 #include <stdint.h>
 
-/* Кольцо принадлежит одному реактору; сокеты и epoll остаются у вызывающего кода. */
+/* One reactor owns the ring. The caller retains the sockets and epoll instance. */
 void *ws_uring_new(int epoll_fd, unsigned entries, unsigned capacity);
 void ws_uring_free(void *ring);
 int ws_uring_watch(void *ring, int operation, int fd, uint64_t id, uint32_t mask);

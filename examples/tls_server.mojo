@@ -2,7 +2,7 @@
 from std.collections import Span
 from std.sys import argv
 from mojolt.websockets.aliases import Bytes
-from mojolt.websockets.sync.server import Server, WSConnection
+from mojolt.websockets.sync.server import Router, Server, WSConnection
 from mojolt.websockets.tls import TLSServerConfig
 
 
@@ -24,9 +24,12 @@ def main() raises:
     var host = String(args[3]) if len(args) > 3 else "127.0.0.1"
     var port = Int(String(args[4])) if len(args) > 4 else 8765
     var workers = Int(String(args[5])) if len(args) > 5 else 1
-    var server = Server[echo](
+    var router = Router()
+    router.add[echo]("/")
+    router.add[echo]("/echo")
+    var server = Server(
         host, port,
-        tls=TLSServerConfig(args[1], args[2]),
+        router=router^, tls=TLSServerConfig(args[1], args[2]),
         worker_count=workers,
     )
     server.bind()

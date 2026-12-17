@@ -2,7 +2,7 @@
 from std.collections import Span
 from std.sys import argv
 from mojolt.websockets.aliases import Bytes
-from mojolt.websockets.sync.server import Server, WSConnection
+from mojolt.websockets.sync.server import Router, Server, WSConnection
 
 
 def echo(mut connection: WSConnection, data: Span[Byte, _]) raises:
@@ -19,8 +19,11 @@ def echo(mut connection: WSConnection, data: Span[Byte, _]) raises:
 def main() raises:
     var args = argv()
     var workers = Int(args[1]) if len(args) > 1 else 1
-    var server = Server[echo](
-        "127.0.0.1", 0, worker_count=workers, cpu_affinity=True,
+    var router = Router()
+    router.add[echo]("/")
+    router.add[echo]("/ws")
+    var server = Server(
+        "127.0.0.1", 0, router=router^, worker_count=workers, cpu_affinity=True,
         shutdown_timeout_ms=1000,
     )
     server.bind()

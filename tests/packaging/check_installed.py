@@ -23,7 +23,7 @@ def compile_consumer(source, target, native=None):
     """Use only the active SDK's default import path and the installed bridge."""
     command = [str(MOJO), "build", str(source), "-o", str(target)]
     if native is not None:
-        command.extend(("-Xlinker", str(native)))
+        command.extend(("-Xlinker", str(native), "-Xlinker", "-lz"))
     return subprocess.run(command, cwd=WORKSPACE, text=True, capture_output=True, timeout=120)
 
 

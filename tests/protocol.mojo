@@ -8,6 +8,8 @@ from mojolt.websockets.frames import Frame, Close, OpCode
 from mojolt.websockets.http import HTTPRequest, Headers, Header, HTTPResponse, has_token, encode
 from mojolt.websockets.protocol import OPEN, CLOSING, CLOSED, CONNECTING
 from mojolt.websockets.protocol.base import receive_data, receive_eof, send_text, send_binary, send_continuation, send_close
+from mojolt.websockets.protocol.messages import MessageStream
+from mojolt.websockets.treading.budget import QueueBudget
 from mojolt.websockets.protocol.client import ClientProtocol
 from mojolt.websockets.protocol.server import ServerProtocol
 from mojolt.websockets.streams import StreamReader
@@ -402,6 +404,42 @@ def test_collect_limit_counts_only_unsent_bytes() raises:
     assert_equal(Bytes(connection.outgoing[connection.outgoing_offset:]), pending)
 
 
+def test_ordered_stream_preserves_reply_before_close() raises:
+    var protocol = open_server()
+    var messages = MessageStream()
+    var wire = Frame(1, str_to_bytes("hello")).serialize(mask=True)
+    wire.extend(Frame(8, Bytes()).serialize(mask=True)[:])
+    MessageStream.feed(protocol, wire)
+    var first = messages.pull(protocol)
+    assert_equal(first.value().opcode, 1)
+    assert_equal(protocol.state, OPEN)
+    send_text(protocol, first.value().data)
+    assert_equal(messages.pull(protocol).value().opcode, 8)
+    assert_equal(protocol.state, CLOSING)
+    var expected = Frame(1, str_to_bytes("hello")).serialize(mask=False)
+    expected.extend(Frame(8, Bytes()).serialize(mask=False)[:])
+    assert_equal(protocol.data_to_send(), expected)
+    assert_equal(len(protocol.events), 0)
+
+
+def test_close_reservation_and_shared_output_limit() raises:
+    var budget = QueueBudget(383)
+    var a = WSConnection(Transport(), open_server(), max_pending_bytes=256, budget=budget)
+    var b = WSConnection(Transport(), open_server(), max_pending_bytes=256, budget=budget)
+    a.send_binary(Bytes(length=252, fill=42))
+    assert_equal(a.pending(), 256)
+    assert_equal(budget.used(), 383)
+    var rejected = False
+    try:
+        b.send_text("full")
+    except:
+        rejected = True
+    assert_true(rejected)
+    a.close(1000, "x" * 123)
+    assert_equal(a.pending(), 383)
+    assert_equal(a.outgoing[256], 136)
+
+
 comptime TestCase = def() raises thin -> None
 
 def main() raises:
@@ -409,6 +447,8 @@ def main() raises:
         ("test_utf8_ascii_blocks_respect_multibyte_boundaries", test_utf8_ascii_blocks_respect_multibyte_boundaries),
         ("test_receive_retains_partial_frame_after_complete_frames", test_receive_retains_partial_frame_after_complete_frames),
         ("test_write_buffers_preserve_borrowed_input", test_write_buffers_preserve_borrowed_input),
+        ("test_ordered_stream_preserves_reply_before_close", test_ordered_stream_preserves_reply_before_close),
+        ("test_close_reservation_and_shared_output_limit", test_close_reservation_and_shared_output_limit),
         ("test_collect_preserves_partial_output_and_eof", test_collect_preserves_partial_output_and_eof),
         ("test_collect_limit_counts_only_unsent_bytes", test_collect_limit_counts_only_unsent_bytes),
         ("test_fragmented_utf8_state", test_fragmented_utf8_state),

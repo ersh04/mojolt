@@ -32,6 +32,7 @@ def install(output, prefix):
     """Install the library, native headers, example sources, and license data."""
     files = {
         output / "mojolt.mojoc": prefix / "lib/mojo/mojolt.mojoc",
+        output / "native-link.json": prefix / "lib/mojolt/native-link.json",
         output / "transport.o": prefix / "lib/mojolt/transport.o",
         output / "libmojolt_native.a": prefix / "lib/libmojolt_native.a",
         ROOT / "LICENSE": prefix / "share/licenses/mojolt/LICENSE",

@@ -1,4 +1,4 @@
-"""Проверить выбор реактора и его поведение при недоступном io_uring."""
+"""Test backend selection when io_uring is unavailable."""
 from std.sys import argv
 from mojolt.websockets.transport import Poller, io_uring_available
 

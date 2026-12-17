@@ -21,7 +21,8 @@ struct watch {
     uint64_t id, token;
     int fd;
     uint32_t mask;
-    int active, armed;
+    int active, armed, queued;
+    unsigned next;
 };
 struct ring {
     int fd, event, epoll_fd;
@@ -32,11 +33,12 @@ struct ring {
     unsigned *cq_head, *cq_tail, *cq_mask, *sq_flags;
     struct io_uring_cqe *cqes;
     struct watch *watches;
-    unsigned capacity;
+    unsigned capacity, free_head, pending_count;
+    unsigned *buckets, *pending;
     uint64_t sequence;
 };
 
-/* Барьеры публикации согласуют общую память кольца с ядром. */
+/* Memory barriers synchronize ring access with the kernel. */
 static unsigned acquire(unsigned *pointer) { return __atomic_load_n(pointer, __ATOMIC_ACQUIRE); }
 static void release(unsigned *pointer, unsigned value) { __atomic_store_n(pointer, value, __ATOMIC_RELEASE); }
 static int enter(struct ring *ring, unsigned count, unsigned flags) {
@@ -71,7 +73,7 @@ static int cancel(struct ring *ring, struct watch *watch) {
     struct io_uring_sqe request = {0};
     request.opcode = IORING_OP_POLL_REMOVE;
     request.addr = watch->token;
-    /* Нулевой идентификатор отличает служебное завершение отмены от готовности. */
+    /* A zero token marks cancellation completions. */
     request.user_data = 0;
     if (submit(ring, request)) return -1;
     watch->armed = 0;
@@ -100,12 +102,14 @@ void ws_uring_free(void *raw) {
         (void)epoll_ctl(ring->epoll_fd, EPOLL_CTL_DEL, ring->event, NULL);
         if (ring->fd >= 0) (void)syscall(__NR_io_uring_register, ring->fd, IORING_UNREGISTER_EVENTFD, NULL, 0);
     }
-    /* В SQE нет указателей на буферы приложения; закрытие кольца отменяет ожидания. */
+    /* Closing the ring cancels pending requests without borrowing application buffers. */
     if (ring->sqes && ring->sqes != MAP_FAILED) munmap(ring->sqes, ring->sqes_size);
     if (ring->cq && ring->cq != ring->sq && ring->cq != MAP_FAILED) munmap(ring->cq, ring->cq_size);
     if (ring->sq && ring->sq != MAP_FAILED) munmap(ring->sq, ring->sq_size);
     if (ring->fd >= 0) close(ring->fd);
     if (ring->event >= 0) close(ring->event);
+    free(ring->pending);
+    free(ring->buckets);
     free(ring->watches);
     free(ring);
     errno = saved;
@@ -118,14 +122,18 @@ void *ws_uring_new(int epoll_fd, unsigned entries, unsigned capacity) {
     ring->epoll_fd = epoll_fd;
     ring->capacity = capacity;
     ring->watches = calloc(capacity, sizeof *ring->watches);
-    if (!ring->watches) goto failure;
+    ring->buckets = calloc(capacity, sizeof *ring->buckets);
+    ring->pending = calloc(capacity, sizeof *ring->pending);
+    if (!ring->watches || !ring->pending || !ring->buckets) goto failure;
+    ring->free_head = 1;
+    for (unsigned i = 1; i < capacity; ++i) ring->watches[i-1].next = i + 1;
     struct io_uring_params params = {0};
     params.flags = IORING_SETUP_CQSIZE;
     params.cq_entries = capacity * 4 > entries * 2 ? capacity * 4 : entries * 2;
     if (params.cq_entries > 65536) params.cq_entries = 65536;
     ring->fd = (int)syscall(__NR_io_uring_setup, entries, &params);
     if (ring->fd < 0) goto failure;
-    /* Потеря CQE нарушила бы владение запросом; старые ядра явно отклоняются. */
+    /* Require reliable delivery of completions to track request ownership. */
     if (!(params.features & IORING_FEAT_NODROP)) { errno = EOPNOTSUPP; goto failure; }
     ring->sq_size = params.sq_off.array + params.sq_entries * sizeof(unsigned);
     ring->cq_size = params.cq_off.cqes + params.cq_entries * sizeof(struct io_uring_cqe);
@@ -150,7 +158,7 @@ void *ws_uring_new(int epoll_fd, unsigned entries, unsigned capacity) {
 #undef CQ_FIELD
     ring->event = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (ring->event < 0) goto failure;
-    /* Это прямой эквивалент io_uring_register_eventfd из liburing. */
+    /* Register the event descriptor directly without liburing. */
     if (syscall(__NR_io_uring_register, ring->fd, IORING_REGISTER_EVENTFD, &ring->event, 1) < 0) goto failure;
     struct epoll_event event = {.events = EPOLLIN, .data.u64 = RING_EVENT};
     if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, ring->event, &event)) goto failure;
@@ -159,34 +167,47 @@ failure:
     ws_uring_free(ring);
     return NULL;
 }
-static struct watch *find(struct ring *ring, uint64_t id) {
-    for (unsigned i = 0; i < ring->capacity; ++i)
-        if (ring->watches[i].active && ring->watches[i].id == id) return &ring->watches[i];
-    return NULL;
+/* Links use slot + 1 so zero terminates both hash chains and the free list. */
+static unsigned *lookup(struct ring *ring, uint64_t id) {
+    unsigned *link = &ring->buckets[id % ring->capacity];
+    while (*link && ring->watches[*link - 1].id != id)
+        link = &ring->watches[*link - 1].next;
+    return link;
+}
+static void schedule(struct ring *ring, unsigned slot) {
+    if (ring->watches[slot].queued) return;
+    ring->watches[slot].queued = 1;
+    ring->pending[ring->pending_count++] = slot;
 }
 int ws_uring_forget(void *raw, uint64_t id) {
     struct ring *ring = raw;
-    struct watch *watch = find(ring, id);
-    if (!watch) return 0;
+    unsigned *link = lookup(ring, id);
+    if (!*link) return 0;
+    unsigned index = *link;
+    struct watch *watch = &ring->watches[index - 1];
     if (cancel(ring, watch)) return -1;
-    memset(watch, 0, sizeof *watch);
+    *link = watch->next;
+    watch->active = 0;
+    watch->next = ring->free_head;
+    ring->free_head = index;
     return 0;
 }
 int ws_uring_watch(void *raw, int operation, int fd, uint64_t id, uint32_t mask) {
     struct ring *ring = raw;
     if (operation == EPOLL_CTL_DEL) return ws_uring_forget(ring, id);
     if (id == 0 || id >= RING_EVENT || fd < 0 || !mask || (mask & ~(uint32_t)(EPOLLIN | EPOLLOUT))) { errno = EINVAL; return -1; }
-    struct watch *watch = find(ring, id);
+    unsigned *link = lookup(ring, id);
+    struct watch *watch = *link ? &ring->watches[*link - 1] : NULL;
     if (operation == EPOLL_CTL_ADD) {
         if (watch) { errno = EEXIST; return -1; }
-        for (unsigned i = 0; i < ring->capacity; ++i) {
-            if (!ring->watches[i].active) {
-                ring->watches[i] = (struct watch){.id = id, .fd = fd, .mask = mask, .active = 1};
-                return 0;
-            }
-        }
-        errno = ENOSPC;
-        return -1;
+        if (!ring->free_head) { errno = ENOSPC; return -1; }
+        *link = ring->free_head;
+        watch = &ring->watches[*link - 1];
+        ring->free_head = watch->next;
+        /* Reuse a pending slot without appending a second rearm request. */
+        *watch = (struct watch){.id = id, .fd = fd, .mask = mask, .active = 1, .queued = watch->queued};
+        schedule(ring, *link - 1);
+        return 0;
     }
     if (operation != EPOLL_CTL_MOD) { errno = EINVAL; return -1; }
     if (!watch) { errno = ENOENT; return -1; }
@@ -194,6 +215,7 @@ int ws_uring_watch(void *raw, int operation, int fd, uint64_t id, uint32_t mask)
         if (cancel(ring, watch)) return -1;
         watch->fd = fd;
         watch->mask = mask;
+        schedule(ring, *link - 1);
     }
     return 0;
 }
@@ -225,10 +247,11 @@ static int reap(struct ring *ring, uint64_t *ids, uint32_t *flags, int capacity)
         unsigned slot = (unsigned)(event.user_data & SLOT_MASK);
         if (slot >= ring->capacity) continue;
         struct watch *watch = &ring->watches[slot];
-        /* Поколение защищает от отменённых операций и повторного использования fd. */
+        /* A generation token rejects stale completions after descriptor reuse. */
         if (!watch->active || watch->token != event.user_data) continue;
         watch->armed = 0;
         watch->token = 0;
+        schedule(ring, slot);
         if (event.res == -ECANCELED) continue;
         ids[count] = watch->id;
         flags[count] = event.res >= 0 ? (uint32_t)event.res : EPOLLERR;
@@ -257,12 +280,15 @@ static int epoll_ready(struct ring *ring, uint64_t *ids, uint32_t *flags, int ca
 int ws_uring_wait(void *raw, uint64_t *ids, uint32_t *flags, int capacity, int timeout_ms) {
     struct ring *ring = raw;
     if (capacity < 1 || capacity > 128 || timeout_ms < -1) { errno = EINVAL; return -1; }
-    /* Повторный POLL_ADD ставится только на следующем обороте после обработки данных. */
-    for (unsigned i = 0; i < ring->capacity; ++i)
-        if (ring->watches[i].active && !ring->watches[i].armed && arm(ring, i)) return -1;
+    while (ring->pending_count) {
+        unsigned slot = ring->pending[--ring->pending_count];
+        struct watch *watch = &ring->watches[slot];
+        watch->queued = 0;
+        if (watch->active && !watch->armed && arm(ring, slot)) return -1;
+    }
     if (flush(ring)) return -1;
     if (drain_event(ring)) return -1;
-    /* Канал управления обслуживается даже при постоянно заполненной CQ. */
+    /* Service control events even when the completion queue stays full. */
     int count = epoll_ready(ring, ids, flags, capacity, 0);
     if (count < 0 || count == capacity) return count;
     int extra = reap(ring, ids + count, flags + count, capacity - count);
@@ -278,7 +304,7 @@ int ws_uring_wait(void *raw, uint64_t *ids, uint32_t *flags, int capacity, int t
     if (count) return count;
     count = epoll_ready(ring, ids, flags, capacity, timeout_ms);
     if (count < 0 || count == capacity) return count;
-    /* eventfd сообщает о наличии работы, а не о числе CQE: остаток читается в следующем wait. */
+    /* A single notification can cover multiple batches of completions. */
     extra = reap(ring, ids + count, flags + count, capacity - count);
     return extra < 0 ? -1 : count + extra;
 }

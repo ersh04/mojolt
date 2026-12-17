@@ -31,10 +31,11 @@ def available():
 
 
 @contextmanager
-def server(cert, key, workers=1, host="127.0.0.1", minimum=12, maximum=13, pin=False):
+def server(cert, key, workers=1, host="127.0.0.1", minimum=12, maximum=13, pin=False, client_ca="-", sni=()):
     command = [str(TLS_SERVER), str(cert), str(key), str(workers), host,
                str(minimum), str(maximum)]
     command.extend(("pin" if pin else "-", os.environ.get("MOJOLT_IO_BACKEND", "epoll")))
+    command.extend([str(client_ca), *map(str, sni)])
     with tempfile.TemporaryFile() as logs:
         process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=logs, text=True)
         try:
@@ -140,6 +141,45 @@ class TLSIntegrationTests(unittest.TestCase):
             raw.close()
         finally:
             peer.sock.close()
+
+    def test_mutual_tls(self):
+        client_cert = self.path / "client.pem"
+        ext = self.path / "client.cnf"
+        ext.write_text("extendedKeyUsage=clientAuth\n")
+        subprocess.run(["openssl", "x509", "-req", "-in", self.path / "server.csr",
+                        "-CA", self.ca, "-CAkey", self.ca_key, "-set_serial", "4",
+                        "-days", "1", "-extfile", ext, "-out", client_cert], check=True, capture_output=True)
+        with server(self.cert, self.key, client_ca=self.ca) as (_, port):
+            command = [TLS_CLIENT, f"wss://localhost:{port}/", self.ca, "12", "13"]
+            rejected = subprocess.run(command, capture_output=True, timeout=5)
+            self.assertNotEqual(rejected.returncode, 0)
+            accepted = subprocess.run([*command, client_cert, self.key], capture_output=True, timeout=5)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+
+    def test_sni_and_reload_preserve_open_connections(self):
+        current = self.path / "current.pem"
+        current.write_bytes(self.cert.read_bytes())
+        with server(current, self.key, sni=(self.dns_only, self.key)) as (_, port):
+            named = self.peer(port)
+            self.assertEqual(int(named.sock.getpeercert()["serialNumber"], 16), 3)
+            self.close_peer(named)
+            peer = self.peer(port, hostname="127.0.0.1")
+            self.assertEqual(int(peer.sock.getpeercert()["serialNumber"], 16), 2)
+            for contents, serial in [(b"invalid", 2), (self.dns_only.read_bytes(), 3)]:
+                current.write_bytes(contents)
+                peer.sock.sendall(wire.frame(b"__reload__", 1))
+                self.assertEqual(peer.recv_frame(), (1, b"requested"))
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                ctx.check_hostname = False
+                ctx.load_verify_locations(cafile=self.ca)
+                for _ in range(20):
+                    fresh = self.peer(port, ctx, hostname="127.0.0.1")
+                    actual = int(fresh.sock.getpeercert()["serialNumber"], 16)
+                    self.close_peer(fresh)
+                    if actual == serial:
+                        break
+                self.assertEqual(actual, serial)
+            self.close_peer(peer)
 
     def test_python_client_versions_and_repeated_messages(self):
         for version in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):

@@ -1,4 +1,4 @@
-"""Проверить io_uring, пробуждение epoll, отмену и совместимость сетевых протоколов."""
+"""Test io_uring notifications, epoll wakeups, cancellation and protocol interoperability."""
 import os
 from pathlib import Path
 import shlex

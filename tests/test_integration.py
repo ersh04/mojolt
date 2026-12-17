@@ -17,6 +17,7 @@ import subprocess
 import threading
 import time
 import unittest
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = Path(os.environ.get("MOJOLT_BUILD_DIR", ROOT / "build"))
@@ -177,6 +178,33 @@ class ServerIntegration(unittest.TestCase):
             peer.sock.sendall(bytes([byte]))
         self.assertEqual(peer.recv_frame(), (2, b"split"))
 
+    def test_messages_before_close_in_one_write(self):
+        peer = self.ws(tail=frame(b"first", 1) + frame(b"sec", 2, False)
+                       + frame(b"p", 9) + frame(b"ond", 0) + frame(b"\x03\xe8", 8)
+                       + frame(b"ignored"))
+        for expected in [(1, b"first"), (10, b"p"), (2, b"second"), (8, b"\x03\xe8")]:
+            self.assertEqual(peer.recv_frame(), expected)
+        self.assertEqual(peer.buffer, b"")
+        self.assertEqual(peer.sock.recv(1), b"")
+
+    def test_valid_message_before_protocol_failure(self):
+        peer = self.ws(tail=frame(b"ok") + frame(b"bad", masked=False))
+        self.assertEqual(peer.recv_frame(), (2, b"ok"))
+        self.assert_close(peer, 1002)
+
+    def test_large_reply_before_close(self):
+        peer = self.ws()
+        data = b"x" * 800000
+        peer.sock.sendall(frame(data) + frame(b"", 8))
+        self.assertEqual(peer.recv_frame(), (2, data))
+        self.assertEqual(peer.recv_frame(), (8, b""))
+
+    def test_version_response_and_upgrade_tokens(self):
+        self.ws(request(upgrade=b"h2c, websocket"))
+        peer = Peer(self.tcp())
+        peer.sock.sendall(request().replace(b"Version: 13", b"Version: 7"))
+        self.assertIn(b"sec-websocket-version: 13", peer.headers().lower())
+
     def test_fragmented_utf8_with_interleaved_ping(self):
         peer = self.ws()
         data = "🌍".encode()
@@ -333,6 +361,103 @@ class ServerIntegration(unittest.TestCase):
         self.assertIsNotNone(parsedate_to_datetime(date).tzinfo)
 
 
+class RoutingIntegration(unittest.TestCase):
+    def setUp(self):
+        self.process, self.port = self.enterContext(running_server())
+
+    def connect(self, target, extra=b""):
+        sock = socket.create_connection(("127.0.0.1", self.port), timeout=3)
+        self.addCleanup(sock.close)
+        peer = Peer(sock)
+        sock.sendall(request(extra=extra).replace(b"/echo?q=1", target))
+        return peer, peer.headers().lower()
+
+    def test_reserved_opcodes_and_close_codes(self):
+        for opcode in (*range(3, 8), *range(11, 16)):
+            with self.subTest(opcode=opcode):
+                peer, _ = self.connect(b"/echo")
+                peer.sock.sendall(frame(b"", opcode))
+                kind, data = peer.recv_frame()
+                self.assertEqual((kind, data[:2]), (8, b"\x03\xea"))
+                peer.sock.close()
+        for code in (0, 999, 1004, 1005, 1006, 1015, 1016, 2000, 2999, 3000, 4999, 5000, 65535):
+            with self.subTest(code=code):
+                peer, _ = self.connect(b"/echo")
+                peer.sock.sendall(frame(struct.pack("!H", code), 8))
+                kind, data = peer.recv_frame()
+                expected = code if 3000 <= code <= 4999 else 1002
+                self.assertEqual((kind, int.from_bytes(data[:2], "big")), (8, expected))
+                peer.sock.close()
+
+    def test_control_frames_during_fragmentation(self):
+        peer, _ = self.connect(b"/echo")
+        peer.sock.sendall(frame(b"\xe2", 1, False) + frame(b"", 0, False)
+                          + frame(b"unsolicited", 10) + frame(b"p" * 125, 9)
+                          + frame(b"\x82\xac", 0) + frame(b"", 8))
+        self.assertEqual(peer.recv_frame(), (10, b"p" * 125))
+        self.assertEqual(peer.recv_frame(), (1, "€".encode()))
+        self.assertEqual(peer.recv_frame(), (8, b""))
+
+    def test_request_validation_and_lifecycle(self):
+        for path, code in [(b"/unknown", 404), (b"/guard", 403), (b"/Upper", 404)]:
+            _, headers = self.connect(path)
+            self.assertTrue(headers.startswith(f"http/1.1 {code}".encode()), headers)
+        peer, headers = self.connect(b"/guard?key=42", b"X-Test: yes\r\n")
+        self.assertIn(b"101 switching", headers)
+        self.assertEqual(peer.recv_frame(), (1, b"/guard?key=42"))
+        peer.sock.sendall(frame(b"\x03\xe8done", 8))
+        self.assertEqual(peer.recv_frame(), (8, b"\x03\xe8done"))
+        self.assertTrue(select.select([self.process.stdout], [], [], 2)[0])
+        self.assertEqual(self.process.stdout.readline().strip(), "CLOSED 1000 done")
+
+    def test_negotiation_and_compressed_fragments(self):
+        extra = (b"Sec-WebSocket-Protocol: other\r\nSec-WebSocket-Protocol: upper.v1\r\n"
+                 b"Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n")
+        peer, headers = self.connect(b"/upper?test", extra)
+        self.assertIn(b"sec-websocket-protocol: upper.v1", headers)
+        self.assertIn(b"sec-websocket-extensions: permessage-deflate", headers)
+        for payload in [b"hello", b"hello" * 100, b""]:
+            encoder = zlib.compressobj(wbits=-15)
+            data = (encoder.compress(payload) + encoder.flush(zlib.Z_SYNC_FLUSH))[:-4]
+            peer.sock.sendall(frame(data[:1], 1, False, reserved=64) + frame(b"p", 9) + frame(data[1:], 0))
+            self.assertEqual(peer.recv_frame(), (10, b"p"))
+            first, size = peer.exact(2)
+            self.assertEqual(first, 0xc1)
+            decoded = zlib.decompressobj(-15).decompress(peer.exact(size) + b"\x00\x00\xff\xff")
+            self.assertEqual(decoded, payload.upper())
+
+    def test_deflate_final_block_and_reserved_bits(self):
+        peer, _ = self.connect(b"/upper", b"Sec-WebSocket-Extensions: permessage-deflate\r\n")
+        encoder = zlib.compressobj(wbits=-15)
+        data = encoder.compress(b"final") + encoder.flush(zlib.Z_FINISH) + b"\x00"
+        peer.sock.sendall(frame(data, 1, reserved=64))
+        first, size = peer.exact(2)
+        self.assertEqual(first, 0xc1)
+        self.assertEqual(zlib.decompressobj(-15).decompress(peer.exact(size) + b"\x00\x00\xff\xff"), b"FINAL")
+        peer.sock.sendall(frame(b"bad", 9, reserved=64))
+        opcode, payload = peer.recv_frame()
+        self.assertEqual((opcode, int.from_bytes(payload[:2], "big")), (8, 1002))
+
+    def test_invalid_offers_and_decompression_limit(self):
+        for value in [b"a, a", b"not valid", b""]:
+            _, head = self.connect(b"/upper", b"Sec-WebSocket-Protocol: " + value + b"\r\n")
+            self.assertIn(b"400 bad request", head)
+        for data, code in [(b"\xff", 1002), (b"x" * 1048577, 1009)]:
+            peer, _ = self.connect(b"/upper", b"Sec-WebSocket-Extensions: permessage-deflate\r\n")
+            if code == 1009:
+                encoder = zlib.compressobj(wbits=-15)
+                data = (encoder.compress(data) + encoder.flush(zlib.Z_SYNC_FLUSH))[:-4]
+            peer.sock.sendall(frame(data, 1, reserved=64))
+            opcode, payload = peer.recv_frame()
+            self.assertEqual((opcode, int.from_bytes(payload[:2], "big")), (8, code))
+
+    def test_async_client_negotiated_fragmentation(self):
+        result = subprocess.run([BUILD / "async-fixture", f"ws://127.0.0.1:{self.port}/upper"],
+                                capture_output=True, text=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["open upper.v1", "received", "closed 1000"])
+
+
 class DescriptorPressureIntegration(unittest.TestCase):
     def test_descriptor_exhaustion_preserves_existing_clients(self):
         import resource
@@ -370,6 +495,66 @@ class IPv6Integration(unittest.TestCase):
 
 
 class IndependentClientIntegration(unittest.TestCase):
+    def test_reject_unsolicited_negotiation_and_masked_server_frames(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            port = listener.getsockname()[1]
+            for header in (b"Sec-WebSocket-Protocol: unoffered\r\n",
+                           b"Sec-WebSocket-Extensions: permessage-deflate\r\n", b""):
+                with self.subTest(header=header), subprocess.Popen(
+                        [BUILD / "client-fixture", f"ws://127.0.0.1:{port}/"],
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                    conn, _ = listener.accept()
+                    with conn:
+                        peer = Peer(conn)
+                        lines = peer.headers().decode().split("\r\n")
+                        key = next(line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("sec-websocket-key:"))
+                        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest())
+                        response = (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                                    b"Upgrade: websocket\r\nSec-WebSocket-Accept: " + accept + b"\r\n" + header + b"\r\n")
+                        conn.sendall(response)
+                        if not header:
+                            self.assertEqual(peer.recv_frame(True)[0], 1)
+                            conn.sendall(frame(b"server", 1, masked=True))
+                            opcode, data = peer.recv_frame(True)
+                            self.assertEqual((opcode, data[:2]), (8, b"\x03\xea"))
+                        else:
+                            self.assertEqual(conn.recv(1), b"")
+                    client.communicate(timeout=5)
+                    self.assertNotEqual(client.returncode, 0)
+
+    def test_reconnect_and_buffered_messages_before_close(self):
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            listener.settimeout(4)
+            port = listener.getsockname()[1]
+            with subprocess.Popen([BUILD / "client-fixture", f"ws://127.0.0.1:{port}/", "retry"],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+                keys = set()
+                for attempt in range(2):
+                    conn, _ = listener.accept()
+                    with conn:
+                        peer = Peer(conn)
+                        lines = peer.headers().decode().split("\r\n")
+                        key = next(line.split(":", 1)[1].strip() for line in lines if line.lower().startswith("sec-websocket-key:"))
+                        keys.add(key)
+                        accept = base64.b64encode(hashlib.sha1((key + GUID).encode()).digest())
+                        response = (b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\n"
+                                    b"Upgrade: websocket\r\nSec-WebSocket-Accept: " + accept + b"\r\n\r\n")
+                        if attempt == 0:
+                            conn.sendall(response + frame(b"before", 1, masked=False))
+                        else:
+                            conn.sendall(response + frame(b"after", 1, masked=False) + frame(b"last", 1, masked=False)
+                                         + frame(b"\x03\xe8", 8, masked=False))
+                            self.assertEqual(peer.recv_frame(True), (8, b"\x03\xe8"))
+                out, err = client.communicate(timeout=5)
+                self.assertEqual(client.returncode, 0, err)
+                self.assertIn(b"reconnected", out)
+                self.assertEqual(len(keys), 2)
+
     def test_mojo_client_against_independent_peer(self):
         errors = []
         listener = socket.socket()

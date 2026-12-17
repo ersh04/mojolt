@@ -30,6 +30,7 @@ from mojolt.websockets.http import (
     HTTPResponse,
 )
 from mojolt.websockets.frames import Frame, Close
+from mojolt.websockets.protocol.negotiation import Negotiation, DEFLATE, supports_deflate, protocol_list
 from mojolt.websockets.protocol import (
     CONNECTING,
     CLIENT,
@@ -65,6 +66,7 @@ struct ClientProtocol(Copyable, Movable, Protocol):
     var key: String
     var wsuri: URI
     var origin: Optional[String]
+    var negotiation: Negotiation
     var reader: StreamReader
     var events: List[Event]
     var writes: Bytes
@@ -96,6 +98,7 @@ struct ClientProtocol(Copyable, Movable, Protocol):
         var origin: Optional[String] = None,
         max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE,
         max_header_size: Int = 65536,
+        *, subprotocols: List[String] = List[String](), compression: Bool = False,
     ):
         if not key:
             self.key = b64encode(gen_token(16))
@@ -103,9 +106,10 @@ struct ClientProtocol(Copyable, Movable, Protocol):
             self.key = key.value()
         self.wsuri = uri.copy()
         self.origin = origin^
+        self.negotiation = Negotiation(subprotocols, compression)
         self.reader = StreamReader()
         self.events = List[Event]()
-        self.writes = Bytes(capacity=DEFAULT_BUFFER_SIZE)
+        self.writes = Bytes()
         self.state = CONNECTING
         self.expect_cont_frame = False
         self.parser_exc = None
@@ -133,6 +137,7 @@ struct ClientProtocol(Copyable, Movable, Protocol):
         self.origin = copy.origin
 
         # Preserve unread bytes, queued events and pending output in a copy.
+        self.negotiation = copy.negotiation.copy()
         self.reader = copy.reader.copy()
         self.events = copy.events.copy()
         self.writes = copy.writes.copy()
@@ -346,18 +351,10 @@ struct ClientProtocol(Copyable, Movable, Protocol):
                 user_info[0], user_info[1]
             )
 
-        # if self.available_extensions is not None:
-        #     extensions_header = build_extension(
-        #         [
-        #             (extension_factory.name, extension_factory.get_request_params())
-        #             for extension_factory in self.available_extensions
-        #         ]
-        #     )
-        #     headers["Sec-WebSocket-Extensions"] = extensions_header
-        #
-        # if self.available_subprotocols is not None:
-        #     protocol_header = build_subprotocol(self.available_subprotocols)
-        #     headers["Sec-WebSocket-Protocol"] = protocol_header
+        if self.negotiation.protocols:
+            headers["Sec-WebSocket-Protocol"] = self.negotiation.offer()
+        if self.negotiation.compression:
+            headers["Sec-WebSocket-Extensions"] = DEFLATE
 
         return HTTPRequest(self.wsuri, headers=headers)
 
@@ -371,7 +368,7 @@ struct ClientProtocol(Copyable, Movable, Protocol):
         self.write_data(encode(request.copy()))
 
     def process_response(mut self, response: HTTPResponse) raises -> None:
-        """Process the handshare response from the server."""
+        """Validate the server response before committing negotiation state."""
         comptime assert Self.side == CLIENT, (
             "Protocol.process_response() is only available for client"
             " connections."
@@ -379,13 +376,11 @@ struct ClientProtocol(Copyable, Movable, Protocol):
 
         if response.protocol != "HTTP/1.1":
             raise Error("InvalidHTTP: expected HTTP/1.1")
-        if "Sec-WebSocket-Extensions" in response.headers or "Sec-WebSocket-Protocol" in response.headers:
-            raise Error("InvalidHeader: unsolicited negotiation")
+        if self.state != CONNECTING:
+            raise Error("InvalidState: unexpected response")
         if response.status_code != 101:
             raise Error("InvalidStatus: " + String(response.status_code))
 
-        # TODO: Support for several "Connection" headers
-        # See process_response in the Python implementation
         if "Connection" not in response.headers:
             raise Error('InvalidHeader: Missing "Connection" header')
 
@@ -399,8 +394,6 @@ struct ClientProtocol(Copyable, Movable, Protocol):
         if "Upgrade" not in response.headers:
             raise Error('InvalidHeader: Missing "Upgrade" header')
 
-        # TODO: Support for several "Upgrade" headers
-        # See process_response in the Python implementation
         var upgrade = response.headers["Upgrade"]
 
         if upgrade.lower() != "websocket":
@@ -417,7 +410,28 @@ struct ClientProtocol(Copyable, Movable, Protocol):
                 'InvalidHeader: "Sec-WebSocket-Accept" header is invalid'
             )
 
+        var selected_protocol = String()
+        var compressed = False
+        if "Transfer-Encoding" in response.headers or "Content-Length" in response.headers:
+            raise Error("InvalidHeader: body on Upgrade")
+        if "Sec-WebSocket-Protocol" in response.headers:
+            var selected = response.headers["Sec-WebSocket-Protocol"]
+            if selected not in self.negotiation.protocols:
+                raise Error("InvalidHeader: unsolicited subprotocol")
+            selected_protocol = selected
+        if "Sec-WebSocket-Extensions" in response.headers:
+            if not self.negotiation.compression or not supports_deflate(response.headers["Sec-WebSocket-Extensions"], True):
+                raise Error("InvalidHeader: unsolicited extension")
+            compressed = True
+        self.negotiation.selected = selected_protocol
+        self.negotiation.active = compressed
         self.set_state(OPEN)
+
+    def compression_active(self) -> Bool:
+        return self.negotiation.active
+
+    def decode_frame(mut self, mut frame: Frame) raises:
+        self.negotiation.decode(frame, self.remaining_size())
 
     def remaining_size(self) -> Int:
         return self.max_size - self.curr_size.value() if self.curr_size else self.max_size

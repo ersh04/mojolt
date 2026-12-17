@@ -226,6 +226,13 @@ struct Headers(Copyable, Equatable, Movable, Writable):
             raise Error("Failed to read second word from request line")
         r.increment()
         var third = r.read_line()
+        var response = to_string(first).startswith("HTTP/")
+        if response:
+            if len(second) != 3:
+                raise Error("InvalidHTTP: status code")
+            for digit in second:
+                if digit < 48 or digit > 57:
+                    raise Error("InvalidHTTP: status code")
 
         while r.available() and not is_newline(r.peek()):
             var key = r.read_until(BytesConstant.COLON)
@@ -241,7 +248,7 @@ struct Headers(Copyable, Equatable, Movable, Writable):
                     raise Error("InvalidHeader: invalid name")
             var v = String(to_string(value).strip())
             if k in self._inner:
-                if k != "connection" and k != "upgrade":
+                if k not in ("connection", "upgrade") and (response or k not in ("sec-websocket-protocol", "sec-websocket-extensions")):
                     raise Error("InvalidHeader: duplicate " + k)
                 v = self._inner[k] + ", " + v
             self._inner[k] = v
@@ -399,8 +406,10 @@ struct HTTPRequest(Copyable, Movable, Writable):
         ):
             raise Error("HTTPRequest.from_bytes: Request body too large.")
 
+        if not uri.startswith("/") and not uri.startswith("http://") and not uri.startswith("https://"):
+            raise Error("InvalidHTTP: request target")
         var request = HTTPRequest(
-            URI.parse(addr + uri),
+            URI.parse(addr + uri if uri.startswith("/") else uri),
             headers=headers,
             method=method,
             protocol=protocol,

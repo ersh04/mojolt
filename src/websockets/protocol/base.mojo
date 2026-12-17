@@ -20,6 +20,7 @@ from mojolt.websockets.frames import (
     OK_CLOSE_CODES,
 )
 from mojolt.websockets.streams import StreamReader
+from mojolt.websockets.protocol.negotiation import compress
 from mojolt.websockets.utils.bytes import gen_mask
 from mojolt.websockets.protocol import (
     CONNECTING,
@@ -58,7 +59,11 @@ def receive_data[
         var frame = parse_frame[gen_mask_func=gen_mask_func](protocol)
         if not frame:
             break
-    # Retain empty-buffer capacity and move any incomplete frame to the front.
+    compact_input(protocol)
+
+
+def compact_input[T: Protocol](mut protocol: T):
+    """Keep only the incomplete frame after consuming available input."""
     var reader_ptr = protocol.get_reader_ptr()
     if reader_ptr[].offset > 0:
         if reader_ptr[].offset == len(reader_ptr[].buffer):
@@ -202,7 +207,7 @@ def parse_frame[
 def parse_buffer[
     T: Protocol,
     gen_mask_func: def() thin -> Bytes = gen_mask,
-](mut protocol: T) raises -> Optional[Frame]:
+](mut protocol: T, *, emit: Bool = True) raises -> Optional[Frame]:
     """
     Parse the buffer into a frame.
 
@@ -212,10 +217,13 @@ def parse_buffer[
 
     Args:
         protocol: Protocol instance.
+        emit: Append a copy to the legacy event queue.
 
     Returns:
         Frame: The parsed WebSocket frame.
     """
+    if protocol.get_discard_sent() or protocol.get_state() not in (OPEN, CLOSING):
+        return None
     var reader_ptr = protocol.get_reader_ptr()
     try:
         var is_masked = T.side == SERVER
@@ -223,12 +231,16 @@ def parse_buffer[
             reader_ptr,
             mask=is_masked,
             max_size=protocol.remaining_size(),
+            compression=protocol.compression_active(),
+            continuation=Int(Bool(protocol.get_curr_size())),
         )
         if optional_frame:
+            protocol.decode_frame(optional_frame.value())
             receive_frame[gen_mask_func=gen_mask_func](
                 protocol, optional_frame.value()
             )
-            protocol.add_event(optional_frame.value().copy())
+            if emit:
+                protocol.add_event(optional_frame.value().copy())
         return optional_frame^
     except error:
         # A short fixed reason always fits in a control frame.
@@ -319,9 +331,7 @@ def receive_frame[
             send_frame[gen_mask_func=gen_mask_func](
                 protocol, Frame(OpCode.OP_CLOSE, frame.data)
             )
-            protocol.set_close_sent(protocol.get_close_rcvd())
             protocol.set_close_rcvd_then_sent(True)
-            protocol.set_state(CLOSING)
 
         # 7.1.2. Start the WebSocket Closing Handshake: "Once an
         # endpoint has both sent and received a Close control frame,
@@ -402,12 +412,26 @@ def send_frame[
     """
     if protocol.get_state() != OPEN and protocol.get_state() != CLOSING:
         raise Error("InvalidState: connection is not open or closing")
-    if protocol.get_eof_sent():
-        raise Error("ProtocolError: EOF already sent")
+    if protocol.get_eof_sent() or protocol.get_discard_sent():
+        raise Error("ProtocolError: connection already terminated")
 
-    var wire = frame.serialize[gen_mask_func=gen_mask_func](mask=T.side == CLIENT)
+    frame.check()
+    var close = Optional[Close](None)
+    if frame.opcode == OpCode.OP_CLOSE:
+        close = Close.parse(frame.data)
+        if protocol.get_close_sent():
+            raise Error("InvalidState: Close already sent")
+    var wire: Bytes
+    if protocol.compression_active() and frame.fin and frame.opcode in (1, 2):
+        var compressed = Frame(frame.opcode, compress(frame.data), rsv1=True)
+        wire = compressed.serialize[gen_mask_func=gen_mask_func](mask=T.side == CLIENT, compression=True)
+    else:
+        wire = frame.serialize[gen_mask_func=gen_mask_func](mask=T.side == CLIENT)
     protocol.validate_outgoing(frame)
     protocol.write_data(wire)
+    if frame.opcode == OpCode.OP_CLOSE:
+        protocol.set_close_sent(close.copy())
+        protocol.set_state(CLOSING)
 
 
 def send_continuation[
@@ -509,7 +533,6 @@ def send_close[
             "InvalidState: connection is not open but "
             + String(protocol.get_state())
         )
-    var close = Close(UInt16(CloseCode.CLOSE_CODE_NO_STATUS_RCVD), "")
     var data = Bytes()
     if not code:
         if reason != "":
@@ -517,19 +540,11 @@ def send_close[
     else:
         if code.value() < 0 or code.value() > 65535:
             raise Error("ProtocolError: invalid status code")
-        close = Close(UInt16(code.value()), reason)
-        data = close.serialize()
+        data = Close(UInt16(code.value()), reason).serialize()
     # 7.1.3. The WebSocket Closing Handshake is Started
     send_frame[gen_mask_func=gen_mask_func](
         protocol, Frame(OpCode.OP_CLOSE, data)
     )
-    # Since the state is OPEN, no close frame was received yet.
-    # As a consequence, protocol.close_rcvd_then_sent remains None.
-    if protocol.get_close_rcvd():
-        raise Error("Close frame received before sending one")
-
-    protocol.set_close_sent(close.copy())
-    protocol.set_state(CLOSING)
 
 
 def send_binary[
@@ -594,19 +609,9 @@ def fail[
     # of an error reading from or writing to the network.
     if protocol.get_state() == OPEN:
         if code != CloseCode.CLOSE_CODE_ABNORMAL_CLOSURE:
-            var close = Close(UInt16(code), reason)
-            var data = close.serialize()
-            send_frame[gen_mask_func=gen_mask_func](
-                protocol, Frame(OpCode.OP_CLOSE, data)
-            )
-            protocol.set_close_sent(close.copy())
-            # If recv_messages() raised an exception upon receiving a close
-            # frame but before echoing it, then close_rcvd is not None even
-            # though the state is OPEN. This happens when the connection is
-            # closed while receiving a fragmented message.
+            send_close[gen_mask_func=gen_mask_func](protocol, code, reason)
             if protocol.get_close_rcvd():
                 protocol.set_close_rcvd_then_sent(True)
-            protocol.set_state(CLOSING)
 
     # When failing the connection, a server closes the TCP connection
     # without waiting for the client to complete the handshake, while a

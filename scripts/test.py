@@ -1,4 +1,4 @@
-"""Собрать и выполнить регрессионные тесты либо проверить готовый каталог сборки."""
+"""Build and run regression tests or use an existing build directory."""
 import argparse
 import os
 from pathlib import Path

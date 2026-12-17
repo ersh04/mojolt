@@ -14,6 +14,7 @@
 static _Thread_local char context_error[512];
 
 #ifdef MOJOLT_TLS_OPENSSL
+#include <strings.h>
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
@@ -27,6 +28,8 @@ struct tls_context {
     BIO_METHOD *method;
     atomic_int references;
     int server;
+    char name[254];
+    struct tls_context *names, *next;
 };
 struct tls_session {
     struct tls_context *context;
@@ -84,6 +87,11 @@ int ws_tls_available(void) { return 1; }
 void ws_tls_context_free(void *raw) {
     struct tls_context *context = raw;
     if (!context || atomic_fetch_sub(&context->references, 1) != 1) return;
+    while (context->names) {
+        struct tls_context *child = context->names;
+        context->names = child->next;
+        ws_tls_context_free(child);
+    }
     SSL_CTX_free(context->ssl);
     BIO_meth_free(context->method);
     free(context);
@@ -113,13 +121,14 @@ void *ws_tls_context_new(int server, const char *certificate, const char *key,
     SSL_CTX_set_options(context->ssl, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_max_early_data(context->ssl, 0);
     SSL_CTX_set_read_ahead(context->ssl, 0);
-    if (server) {
+    if (server || certificate[0] || key[0]) {
         if (!certificate[0] || !key[0] ||
             SSL_CTX_use_certificate_chain_file(context->ssl, certificate) != 1 ||
             SSL_CTX_use_PrivateKey_file(context->ssl, key, SSL_FILETYPE_PEM) != 1 ||
             SSL_CTX_check_private_key(context->ssl) != 1) goto failure;
-    } else {
-        SSL_CTX_set_verify(context->ssl, SSL_VERIFY_PEER, NULL);
+    }
+    if (!server || ca_file[0] || ca_path[0]) {
+        SSL_CTX_set_verify(context->ssl, SSL_VERIFY_PEER | (server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0), NULL);
         if (ca_file[0] || ca_path[0]) {
             if (SSL_CTX_load_verify_locations(context->ssl, ca_file[0] ? ca_file : NULL,
                                               ca_path[0] ? ca_path : NULL) != 1) goto failure;
@@ -130,6 +139,32 @@ failure:
     save_error(context_error, "TLS context", errno);
     ws_tls_context_free(context);
     return NULL;
+}
+static int choose_name(SSL *ssl, int *alert, void *raw) {
+    struct tls_context *root = raw;
+    const char *name = SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name);
+    if (!name) return SSL_TLSEXT_ERR_NOACK;
+    for (struct tls_context *child = root->names; child; child = child->next) {
+        if (strcasecmp(name, child->name)) continue;
+        if (SSL_set_SSL_CTX(ssl, child->ssl)) return SSL_TLSEXT_ERR_OK;
+        *alert = SSL_AD_INTERNAL_ERROR;
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    }
+    return SSL_TLSEXT_ERR_NOACK;
+}
+
+/* Register complete, immutable child contexts before publishing the root. */
+int ws_tls_add_name(void *raw, const char *name, void *other) {
+    struct tls_context *root = raw, *child = other;
+    if (!root || !child || !root->server || !child->server || root == child ||
+        !name[0] || strlen(name) >= sizeof child->name || child->name[0]) return -1;
+    if (!SSL_CTX_set_tlsext_servername_callback(root->ssl, choose_name) ||
+        !SSL_CTX_set_tlsext_servername_arg(root->ssl, root)) return -1;
+    strcpy(child->name, name);
+    atomic_fetch_add(&child->references, 1);
+    child->next = root->names;
+    root->names = child;
+    return 0;
 }
 void *ws_tls_session_new(void *raw, int fd, const char *hostname) {
     struct tls_context *context = raw;
@@ -280,6 +315,9 @@ void *ws_tls_context_new(int server, const char *certificate, const char *key,
     return NULL;
 }
 void ws_tls_context_free(void *context) { (void)context; }
+int ws_tls_add_name(void *root, const char *name, void *child) {
+    (void)root; (void)name; (void)child; return -1;
+}
 void *ws_tls_session_new(void *context, int fd, const char *hostname) { (void)context; (void)fd; (void)hostname; return NULL; }
 void ws_tls_session_free(void *session) { (void)session; }
 int ws_tls_error(void *session, char *out, int capacity) {

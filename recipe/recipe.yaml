@@ -34,12 +34,14 @@ requirements:
     - mojo-compiler ==1.2.0
     - ${{ compiler('c') }}
   host:
+    - zlib
     - mojo-compiler ==1.2.0
   ignore_run_exports:
-    # The bridge contains only libc/POSIX references, with no libgcc runtime calls.
+    # The bridge does not call the libgcc runtime.
     by_name:
       - libgcc
   run:
+    - libzlib
     # Precompiled Mojo packages require the compiler version that produced them.
     - mojo-compiler ==1.2.0
     - __glibc >=2.34
@@ -56,7 +58,7 @@ tests:
         - share/licenses/mojolt/LICENSE
         - share/mojolt/examples/multithreaded_server.mojo
   - script:
-      - mojo build tests/packaging/smoke.mojo -Xlinker "${PREFIX}/lib/mojolt/transport.o" -o smoke
+      - mojo build tests/packaging/smoke.mojo -Xlinker "${PREFIX}/lib/mojolt/transport.o" -Xlinker -lz -o smoke
       - ./smoke
     files:
       source:

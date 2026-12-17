@@ -5,6 +5,8 @@ on their reactor thread. Producers transfer owned payloads and receive False
 when the mailbox is full, stopping, or closed. A successful submission means
 queued, not delivered: stale connection IDs are discarded by the reactor.
 """
+from std.collections import Optional
+from mojolt.websockets.treading.budget import QueueBudget, Reservation
 from std.ffi import external_call
 from std.memory import ArcPointer, Pointer
 from mojolt.websockets.aliases import Bytes
@@ -31,7 +33,6 @@ struct ConnectionId(ImplicitlyCopyable):
     var epoch: UInt64
 
 
-@fieldwise_init
 struct Task(Movable):
     """Own one command and its payload until execution or queue rejection."""
 
@@ -40,6 +41,15 @@ struct Task(Movable):
     var payload: Bytes
     var code: Int
     var reason: String
+    var reservation: Optional[Reservation]
+
+    def __init__(out self, connection: ConnectionId, kind: Int, var payload: Bytes, code: Int, reason: String):
+        self.connection = connection
+        self.kind = kind
+        self.payload = payload^
+        self.code = code
+        self.reason = reason
+        self.reservation = None
 
 
 struct MailboxState(Movable):
@@ -50,6 +60,7 @@ struct MailboxState(Movable):
     var tasks: List[Task]
     var capacity: Int
     var max_payload_bytes: Int
+    var reload_requested: Bool
     var stopping: Bool
     var status: Int
     var error: String
@@ -59,6 +70,7 @@ struct MailboxState(Movable):
         self.tasks = List[Task](capacity=capacity)
         self.capacity = capacity
         self.max_payload_bytes = max_payload_bytes
+        self.reload_requested = False
         self.stopping = False
         self.status = 0
         self.error = ""
@@ -75,8 +87,10 @@ struct WorkerControl(Movable):
 
     var mutex: Mutex
     var state: ArcPointer[MailboxState]
+    var budget: QueueBudget
 
-    def __init__(out self, capacity: Int, max_payload_bytes: Int) raises:
+    def __init__(out self, capacity: Int, max_payload_bytes: Int, budget: QueueBudget = QueueBudget()) raises:
+        self.budget = budget.copy()
         if capacity < 1 or max_payload_bytes < 1:
             raise Error("Invalid mailbox limits")
         self.mutex = Mutex()
@@ -99,11 +113,31 @@ struct WorkerControl(Movable):
                 or task.reason.byte_length() > 123
             ):
                 return False
+            var reservation = Reservation(self.budget)
+            if not reservation.resize(task.payload.capacity() + task.reason.byte_length()):
+                return False
+            task.reservation = reservation^
             state.tasks.append(task^)
             state.wake.signal()
             return True
         finally:
             self.mutex.release()
+
+    def reload_tls(self) raises:
+        self.mutex.acquire()
+        try:
+            if not self.state[].stopping:
+                self.state[].reload_requested = True
+                self.state[].wake.signal()
+        finally:
+            self.mutex.release()
+
+    def take_reload(self) raises -> Bool:
+        self.mutex.acquire()
+        var requested = self.state[].reload_requested
+        self.state[].reload_requested = False
+        self.mutex.release()
+        return requested
 
     def request_stop(self) raises:
         """Idempotently request shutdown independently of queue capacity."""
@@ -217,15 +251,17 @@ struct GroupControl(Movable):
     """
 
     var workers: List[ArcPointer[WorkerControl]]
+    var budget: QueueBudget
     var changed: Notification
     var epoch: UInt64
 
     def __init__(
-        out self, count: Int, capacity: Int, max_payload_bytes: Int
+        out self, count: Int, capacity: Int, max_payload_bytes: Int, budget: QueueBudget = QueueBudget()
     ) raises:
         if count < 1 or capacity < 1 or max_payload_bytes < 1:
             raise Error("Invalid worker group limits")
         self.workers = List[ArcPointer[WorkerControl]](capacity=count)
+        self.budget = budget.copy()
         self.changed = Notification()
         self.epoch = 0
         var bytes = external_call["getrandom", Int](
@@ -235,7 +271,7 @@ struct GroupControl(Movable):
             raise Error("Could not allocate a server run identifier")
         for _ in range(count):
             self.workers.append(
-                ArcPointer(WorkerControl(capacity, max_payload_bytes))
+                ArcPointer(WorkerControl(capacity, max_payload_bytes, budget))
             )
 
     def worker_handle(self, index: Int) -> WorkerMailbox:
@@ -262,6 +298,12 @@ struct ServerHandle(Copyable, Movable):
 
     def __init__(out self, group: ArcPointer[GroupControl]):
         self._group = group.copy()
+
+    def reload_tls(self) raises:
+        """Ask all workers to reload certificate files for future connections."""
+        var group = self._group.ptr()
+        for worker in group[].workers:
+            worker.ptr()[].reload_tls()
 
     def shutdown(self) raises:
         """Request graceful shutdown from any thread, including callbacks."""

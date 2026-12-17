@@ -14,7 +14,9 @@ def main() raises:
     var ca = String(args[2]) if len(args) > 2 and args[2] != "-" else ""
     var minimum = Int(String(args[3])) if len(args) > 3 else 12
     var maximum = Int(String(args[4])) if len(args) > 4 else 13
-    var config = TLSClientConfig(ca, minimum_version=minimum, maximum_version=maximum)
+    var cert = String(args[5]) if len(args) > 5 else ""
+    var key = String(args[6]) if len(args) > 6 else ""
+    var config = TLSClientConfig(ca, certificate=cert, private_key=key, minimum_version=minimum, maximum_version=maximum)
     with Client(args[1], tls=config^, timeout_ms=3000, tls_handshake_timeout_ms=500, close_timeout_ms=500) as client:
         client.send_text("Привет 🌍")
         assert_equal(client.recv_text(), "Привет 🌍")
