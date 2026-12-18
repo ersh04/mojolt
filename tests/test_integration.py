@@ -323,6 +323,38 @@ class ServerIntegration(unittest.TestCase):
         self.assertEqual(peer.recv_frame(), (2, b"last"))
         self.assertEqual(peer.sock.recv(1), b"")
 
+    def test_short_reads_resume_partial_frames_across_connections(self):
+        first, second = self.ws(), self.ws()
+        tail = frame(b"split" * 200)
+        first.sock.sendall(frame(b"first") + tail[:7])
+        self.assertEqual(first.recv_frame(), (2, b"first"))
+        second.sock.sendall(frame(b"independent"))
+        self.assertEqual(second.recv_frame(), (2, b"independent"))
+        first.sock.sendall(tail[7:] + frame(b"last") + frame(b"", 8))
+        first.sock.shutdown(socket.SHUT_WR)
+        self.assertEqual(first.recv_frame(), (2, b"split" * 200))
+        self.assertEqual(first.recv_frame(), (2, b"last"))
+        self.assertEqual(first.recv_frame(), (8, b""))
+        self.assertEqual(first.sock.recv(1), b"")
+
+    def test_small_output_batches_stay_on_their_connections(self):
+        peers = [self.ws() for _ in range(8)]
+        for turn in range(8):
+            batches = [
+                [bytes([index, turn, item]) * (20 + item) for item in range(16)]
+                for index in range(len(peers))
+            ]
+            for peer, messages in zip(peers, batches):
+                peer.sock.sendall(b"".join(frame(message) for message in messages))
+            for peer, messages in zip(peers, batches):
+                for message in messages:
+                    self.assertEqual(peer.recv_frame(), (2, message))
+        for peer in peers:
+            peer.sock.sendall(frame(b"final") + frame(b"", 8))
+        for peer in peers:
+            self.assertEqual(peer.recv_frame(), (2, b"final"))
+            self.assertEqual(peer.recv_frame(), (8, b""))
+
     def test_slow_reader_does_not_block_other_clients(self):
         slow = self.ws()
         slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)

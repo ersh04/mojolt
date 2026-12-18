@@ -37,11 +37,20 @@ struct _Scratch(Movable):
     var read_buffer: Bytes
     var input: Bytes
     var frame: Frame
+    var output: Bytes
+    var output_charge: Reservation
+    var cache_limit: Int
 
-    def __init__(out self):
+    def __init__(out self, budget: QueueBudget, workers: Int):
         self.read_buffer = Bytes(length=DEFAULT_BUFFER_SIZE, fill=0)
         self.input = Bytes(capacity=DEFAULT_BUFFER_SIZE)
         self.frame = Frame(OpCode.OP_BINARY, Bytes())
+        self.output = Bytes()
+        self.output_charge = Reservation(budget)
+        self.cache_limit = min(
+            ReactorLimits.OUTPUT_CACHE_MAX_BYTES,
+            budget.limit // ReactorLimits.CACHE_BUDGET_DIVISOR // workers,
+        )
 
 
 struct WSConnection(Movable):
@@ -58,7 +67,6 @@ struct WSConnection(Movable):
     var outgoing_offset: Int
     var _front: Bytes
     var _front_offset: Int
-    var _cache_limit: Int
     var _paused: Bool
     var _buffered: Bool
     var _scheduled: Int
@@ -95,7 +103,6 @@ struct WSConnection(Movable):
         self.outgoing_offset = 0
         self._front = Bytes()
         self._front_offset = 0
-        self._cache_limit = 0
         self._paused = False
         self._buffered = False
         self._scheduled = NO_DEADLINE
@@ -264,8 +271,16 @@ struct WSConnection(Movable):
         self.conn.close()
         self.protocol.set_state(CLOSED)
 
+    def _swap_output(mut self, mut scratch: _Scratch):
+        # The reservation always follows its buffer, even after a short write.
+        swap(self.outgoing, scratch.output)
+        swap(self._output, scratch.output_charge)
+
     def flush(mut self, flags: UInt32 = PollEvent.NONE) raises:
         """Advance a write or TLS shutdown without blocking."""
+        self._flush(flags, 0)
+
+    def _flush(mut self, flags: UInt32, retain_bytes: Int) raises:
         if self.conn.is_closed():
             return
         if self.conn.tls_closing():
@@ -306,7 +321,7 @@ struct WSConnection(Movable):
                     self._front_offset = 0
             self.outgoing_offset += max(0, count - prefix)
         if self.pending() == 0:
-            if self._output.size > self._cache_limit or self.close_after_write:
+            if self._output.size > retain_bytes or self.close_after_write:
                 self.outgoing = Bytes()
                 _ = self._output.resize(0)
             else:
@@ -729,20 +744,27 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
             client.flush(flags)
             if client.conn.is_closed() or client.conn.write_wait() == PollEvent.WRITE:
                 return
-        if client.conn.read_wait() == PollEvent.WRITE:
-            if flags & PollEvent.WRITE == PollEvent.NONE:
-                return
-            Self._read(router, client, scratch)
-        elif not client._paused and (
+        var retry_read = client.conn.read_wait() == PollEvent.WRITE
+        if retry_read and flags & PollEvent.WRITE == PollEvent.NONE:
+            return
+        var reading = retry_read or (not client._paused and (
             client._buffered or flags & PollEvent.READ_OR_EOF != PollEvent.NONE
             or client.conn.pending_plaintext() > 0
-        ):
+        ))
+        # Lend an empty buffer and its charge to only one connection at a time.
+        # A partial write leaves both with the connection until it drains.
+        var borrow = reading and client.pending() == 0
+        if borrow:
+            client._swap_output(scratch)
+        if reading:
             Self._read(router, client, scratch)
         if opening and now_ms() - client.tls_ready_at >= handshake_timeout_ms:
             raise Error("WebSocket handshake timeout")
         if not client.conn.is_closed():
             client.collect()
-            client.flush(flags)
+            client._flush(flags, scratch.cache_limit if borrow else 0)
+        if borrow and client.pending() == 0:
+            client._swap_output(scratch)
 
     def _tasks(mut self, poller: Poller, mut batch: List[Task]) raises:
         """Apply a bounded batch after releasing the producer mutex."""
@@ -817,7 +839,8 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
 
     def _loop(mut self, mut poller: Poller) raises:
         var batch = List[Task](capacity=self.task_queue_capacity if self._control else 0)
-        var scratch = _Scratch()
+        var workers = len(self._control.value().ptr()[].workers) if self._control else WorkerMode.DIRECT
+        var scratch = _Scratch(self.budget, workers)
         var local = List[UInt64]()
         while self.running:
             var now = now_ms()
@@ -892,11 +915,6 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
             poller.watch_mask(PollOp.ADD, fd, id, conn.interest())
             self.clients[id] = WSConnection(conn^, ServerProtocol(self.origins, max_size=self.max_request_body_size), self.max_pending_bytes, self.close_timeout_ms, self.budget)
             ref client = self.clients[id]
-            var workers = len(self._control.value().ptr()[].workers) if self._control else WorkerMode.DIRECT
-            client._cache_limit = min(
-                ReactorLimits.OUTPUT_CACHE_MAX_BYTES,
-                self.budget.limit // ReactorLimits.CACHE_BUDGET_DIVISOR // workers // self.max_connections,
-            )
             client._identifier = ConnectionId(self._worker_id, id, NO_EPOCH)
             if self._control:
                 var group = self._control.value()
@@ -930,6 +948,7 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
         for _ in range(ReactorLimits.READ_BATCH):
             if client.conn.write_wait() == PollEvent.WRITE or client.close_after_write:
                 return
+            var short_read = False
             if client._buffered:
                 client._buffered = False
             else:
@@ -941,6 +960,10 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
                     client.close_after_write = True
                     client.collect()
                     return
+                # A short TCP read can yield to writes and the other ready sockets.
+                # Level-triggered polling will report more bytes or EOF. TLS can
+                # still have buffered records and its own retry requirements.
+                short_read = count < len(scratch.read_buffer) and not client.conn.has_tls()
                 client.last_activity = now_ms()
                 if not client.protocol.get_discard_sent():
                     if not client.protocol.reader.buffer:
@@ -1004,7 +1027,7 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
             if held != client._input.size and not client._input.resize(held):
                 raise Error("Server input queue budget exceeded")
             client.collect()
-            if client._paused or client.close_after_write or client.conn.is_closed():
+            if short_read or client._paused or client.close_after_write or client.conn.is_closed():
                 return
 
     def address(self) -> String:

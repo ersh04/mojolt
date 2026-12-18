@@ -9,6 +9,7 @@ on:
       - 'scripts/build.py'
       - 'scripts/benchmark_ws*'
       - 'scripts/test_benchmark_ws.py'
+      - 'tests/bench_ws.c'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/performance.yml'
@@ -20,6 +21,7 @@ on:
       - 'scripts/build.py'
       - 'scripts/benchmark_ws*'
       - 'scripts/test_benchmark_ws.py'
+      - 'tests/bench_ws.c'
       - 'pyproject.toml'
       - 'uv.lock'
       - '.github/workflows/performance.yml'
@@ -50,9 +52,9 @@ concurrency:
 
 jobs:
   websocket:
-    name: Binary echo / tcpkali2
+    name: Binary echo / bench_ws.c
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 75
     defaults:
       run:
         shell: bash
@@ -82,15 +84,14 @@ jobs:
       - name: Validate benchmark measurement logic
         run: uv run --locked python -m unittest discover -s scripts -p test_benchmark_ws.py -v
 
-      - name: Install verified tcpkali2 0.4.0
+      - name: Build optimized load generator
         run: |
-          curl --fail --silent --show-error --location --retry 3 \
-            https://github.com/limpo1989/tcpkali2/releases/download/v0.4.0/tcpkali2-x86_64-unknown-linux-gnu.tar.gz \
-            --output "$RUNNER_TEMP/tcpkali2.tar.gz"
-          echo "6b2e505e5a4df940b684f38e4d6d47ce52269aba5ff44703c6283bba7a6be42e  $RUNNER_TEMP/tcpkali2.tar.gz" | sha256sum --check --strict
-          mkdir -p "$RUNNER_TEMP/tcpkali2-bin"
-          tar -xzf "$RUNNER_TEMP/tcpkali2.tar.gz" -C "$RUNNER_TEMP/tcpkali2-bin" tcpkali2
-          echo "$RUNNER_TEMP/tcpkali2-bin" >> "$GITHUB_PATH"
+          mkdir -p build/performance
+          set -o pipefail
+          "$CC" -std=c11 $CFLAGS -Wall -Wextra -Werror -pedantic \
+            tests/bench_ws.c -o build/performance/bench_ws \
+            2>&1 | tee build/performance/generator-build.log
+          sha256sum tests/bench_ws.c build/performance/bench_ws > build/performance/generator-sha256.txt
 
       - name: Record build environment
         run: |
@@ -101,7 +102,6 @@ jobs:
             uv run --locked mojo --version
             gcc --version
             ldd --version
-            tcpkali2 --version
             lscpu
             free -h
             env | sort | grep -E '^(CC|CFLAGS|BENCH_[A-Z_]+|ImageOS|ImageVersion|RUNNER_(OS|ARCH|ENVIRONMENT))='
@@ -117,6 +117,7 @@ jobs:
         run: |
           uv run --locked python scripts/benchmark_ws.py \
             --server build/performance/benchmark-server \
+            --bench build/performance/bench_ws \
             --output build/performance/results \
             --duration "$BENCH_DURATION" \
             --repeats "$BENCH_REPEATS" \
@@ -130,6 +131,8 @@ jobs:
           path: |
             build/performance/environment.txt
             build/performance/build.log
+            build/performance/generator-build.log
+            build/performance/generator-sha256.txt
             build/performance/results/
           if-no-files-found: warn
           retention-days: 30

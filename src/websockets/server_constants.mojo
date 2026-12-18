@@ -48,8 +48,8 @@ struct ReactorLimits:
     comptime HEADROOM_DIVISOR = 4
     comptime RESUME_DIVISOR = 2
 
-    # Divide the cache allowance across all connection slots and workers.
-    comptime OUTPUT_CACHE_MAX_BYTES = 1024
+    # Share a single drained output buffer across all connections of a worker.
+    comptime OUTPUT_CACHE_MAX_BYTES = 4 * 1024
     comptime CACHE_BUDGET_DIVISOR = 8
     comptime INPUT_COMPACT_MIN_BYTES = 1024
     comptime INPUT_COMPACT_RATIO = 2

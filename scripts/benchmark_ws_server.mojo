@@ -1,4 +1,4 @@
-"""Isolated binary echo server for tcpkali2 measurements."""
+"""Isolated binary echo server for bench_ws.c measurements."""
 from std.collections import Span
 from std.sys import argv
 from mojolt.websockets.sync.server import Router, Server, WSConnection

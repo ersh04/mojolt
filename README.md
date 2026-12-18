@@ -50,29 +50,43 @@ performance → Run workflow**. Manual inputs select the measurement duration,
 repetitions, and binary payload size (defaults: 30 seconds, 3 runs, 64 bytes).
 Each run includes a separate five-second warmup.
 
-The workflow builds an isolated echo server and installs checksum-verified
-**tcpkali2 0.4.0**. It measures ping-pong with 1 and 16 connections, plus pipeline
-with 16, 500, and 1000 connections. The server uses up to two physical cores;
-the generator uses the remaining cores. SMT siblings are excluded, and the
-actual CPU allocation is recorded. At least two available physical cores are
-required. The local example server on port 8765 is not used.
+The workflow builds an isolated echo server and compiles
+[bench_ws.c](tests/bench_ws.c) with the runner's C compiler. It measures ping-pong
+with 1 and 16 connections, pipeline with 16 connections at depth 512, and pipeline
+with 500 and 1000 connections at depths 4, 16, and 512. Depth is the number of
+outstanding requests per connection.
+
+By default, the server uses one physical core and the generators use up to three
+other physical cores. SMT siblings are excluded. At least two available physical
+cores are required. Each generator process is single-threaded, and connection
+counts are distributed across processes. A one-connection workload uses one
+generator. All generators complete connection setup before a common monotonic
+deadline starts their warmup. The actual CPU allocation is recorded.
 
 The Actions summary reports median responses per second, the throughput range,
-mean RTT, p99, and process CPU usage. Download the run artifact for raw CSV,
-JSON, logs, CPU samples, tool versions, and machine details. Percentiles in the
-summary are medians of the individual runs' percentiles, not pooled percentiles.
-Pipeline latency includes batching and queueing. Separate checks verify the
-contents of 100 binary echoes both before and after the suite; tcpkali2 does not
-validate every payload or drain every pending message when a load run ends.
+mean RTT, p99, and process CPU usage. Download the run artifact for raw JSON
+counters, latency histograms, CSV summaries, logs, CPU samples, source and binary
+checksums, and machine details. Within each run, mean RTT is calculated from
+total RTT and response counts, and p99 from pooled histogram bins. The summary
+then takes medians across repetitions.
 
-Connection failures, incorrect probe echoes, empty measurements, timeouts, and
-server crashes fail the job. There is no fixed throughput or latency gate on
-shared GitHub runners: hardware and scheduling vary between runs. These results
-measure that runner configuration, rather than a universal server capacity.
+Histogram resolution is 1 µs below 10 ms and 100 µs below 1010 ms. Longer delays
+share an overflow bucket, whose count is recorded. Pipeline latency includes
+batching and queueing. Separate checks verify the contents of 100 binary echoes
+both before and after the suite. The load generator checks frame boundaries
+without validating every payload or draining every outstanding reply at the end.
 
-Run the same suite locally after installing tcpkali2 0.4.0:
+Connection failures, incorrect probe echoes, invalid counters, incomplete or
+unsynchronized measurements, timeouts, and server crashes fail the job.
+Shared GitHub runners have variable hardware and scheduling, so the workflow
+records observations without a fixed throughput or latency threshold.
+
+Run the same suite locally with a Linux C compiler and the project dependencies.
 
 ```sh
+mkdir -p build/performance
+cc -std=c11 -O3 -DNDEBUG -Wall -Wextra -Werror -pedantic \
+  tests/bench_ws.c -o build/performance/bench_ws
 CFLAGS="-O3 -DNDEBUG" uv run --locked python scripts/build.py \
   --build-dir build/performance benchmark-server
 uv run --locked python scripts/benchmark_ws.py \
@@ -80,8 +94,9 @@ uv run --locked python scripts/benchmark_ws.py \
 ```
 
 Use a new empty `--output` directory for another suite. `--server-workers N`
-selects the server core count explicitly while reserving the remaining physical
-cores for the generator.
+selects the server core count, and `--client-workers N` limits generator cores.
+Use repeated `--case connections/depth` arguments to select workloads, such as
+`--case 500/4 --case 1000/16`. `--bench PATH` selects the compiled generator.
 
 ## Component builds and toolchains
 
@@ -509,6 +524,10 @@ Each worker reuses a 64 KiB receive buffer and frame storage across connections.
 When a large plain TCP queue grows, the reactor can send its two segments
 together with `sendmsg`. Short writes advance only the accepted prefix.
 TLS connections keep a contiguous queue for OpenSSL retries.
+After a short plain TCP read, the reactor dispatches complete buffered messages
+and attempts their replies before reading again. Level-triggered polling reports
+any remaining input or EOF on the next turn. TLS retains its buffered-record and
+retry handling.
 
 ### Configuration
 
@@ -544,11 +563,13 @@ server.serve_forever()
   It charges output buffers, partial input and fragment buffers, mailbox payloads
   and batches in progress. Pending data reserves 127 bytes for a final Close.
   The service rejects excess commands and isolates overflowing connections.
-  Small drained output buffers remain charged while cached. Each connection
-  can retain at most 1 KiB this way, with a combined cache allowance of at
-  most one eighth of the budget across all configured connection slots.
-  Per-connection metadata, worker scratch space, fixed task slots, temporary
-  codec buffers, socket buffers and OpenSSL allocations are outside this limit.
+  Each worker caches one drained output buffer of at most 4 KiB, including
+  its Close reservation. The combined cache allowance is at most one eighth
+  of the budget across all workers. Cached storage remains charged.
+  A partial write keeps its buffer and reservation on the owning connection.
+  Per-connection metadata, worker input and frame scratch space, fixed task
+  slots, temporary codec buffers, socket buffers and OpenSSL allocations are
+  outside this limit.
 - `max_pending_bytes` limits unsent application output on one connection.
   The reactor pauses input between messages when pending bytes reach 75% of
   this limit (rounded up) or 256 KiB, whichever is smaller. It resumes at
