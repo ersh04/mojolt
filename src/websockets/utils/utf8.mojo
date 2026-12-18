@@ -5,6 +5,7 @@ surrogates and code points above U+10FFFF. Ping and Pong do not touch this
 state, and only the final data frame requires that no character is partial.
 """
 
+from std.collections import Span
 from mojolt.websockets.aliases import Bytes
 
 struct UTF8Validator(Copyable, Movable):
@@ -19,6 +20,9 @@ struct UTF8Validator(Copyable, Movable):
         self.high = 191
 
     def feed(mut self, data: Bytes, final: Bool) raises:
+        self.feed_span(data[:], final)
+
+    def feed_span(mut self, data: Span[Byte, _], final: Bool) raises:
         var index = 0
         # Skip complete leading ASCII blocks, then use the general decoding path.
         if self.remaining == 0:

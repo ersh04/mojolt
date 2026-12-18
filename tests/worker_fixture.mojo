@@ -82,7 +82,7 @@ def echo(mut connection: WSConnection, data: Span[Byte, _]) raises:
         else:
             connection.send_text(text)
     else:
-        connection.send_binary(Bytes(data))
+        connection.send_binary(data)
 
 
 def main() raises:

@@ -6,7 +6,7 @@ monotonic deadline and presents ordinary blocking send/receive operations.
 from std.collections import Optional
 from std.memory import Pointer
 from std.ffi import external_call
-from mojolt.websockets.aliases import Bytes, DEFAULT_MAX_REQUEST_BODY_SIZE
+from mojolt.websockets.aliases import Bytes, DEFAULT_BUFFER_SIZE, DEFAULT_MAX_REQUEST_BODY_SIZE
 from mojolt.websockets.frames import Frame, OpCode
 from mojolt.websockets.protocol import OPEN, CONNECTING, CLOSED
 from mojolt.websockets.protocol.messages import MessageStream
@@ -37,6 +37,7 @@ struct Client(Movable):
     var reconnect_delay_ms: Int
     var _opened: Bool
     var _messages: MessageStream
+    var _read_buffer: Bytes
 
     def __init__(out self, uri: String, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, timeout_ms: Int = 30000, close_timeout_ms: Int = 5000, origin: Optional[String] = None, *, tls: Optional[TLSClientConfig] = None, tls_handshake_timeout_ms: Int = 10000,
         subprotocols: List[String] = List[String](), compression: Bool = False,
@@ -50,6 +51,7 @@ struct Client(Movable):
         self.reconnect_delay_ms = reconnect_delay_ms
         self._opened = False
         self._messages = MessageStream()
+        self._read_buffer = Bytes()
         if max_size < 1 or timeout_ms < 1 or close_timeout_ms < 1 or tls_handshake_timeout_ms < 1:
             raise Error("Invalid client limits")
         self.uri = URI.parse(uri)
@@ -191,13 +193,14 @@ struct Client(Movable):
                 return data^
 
     def _read_available(mut self) raises:
-        var buffer = Bytes()
-        var count = self.conn.try_read(buffer)
+        if not self._read_buffer:
+            self._read_buffer.resize(DEFAULT_BUFFER_SIZE, fill=0)
+        var count = self.conn.try_read_into(self._read_buffer)
         if count == 0:
             receive_eof(self.protocol)
             raise Error("EOF: unexpected transport closure")
-        if count > 0:
-            MessageStream.feed(self.protocol, buffer)
+        if count > 0 and not self.protocol.get_discard_sent():
+            self.protocol.reader.feed_span(self._read_buffer[:count])
 
     def _retry(mut self, mut attempts: Int) raises -> Bool:
         self.abort()

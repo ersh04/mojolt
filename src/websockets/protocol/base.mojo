@@ -222,26 +222,31 @@ def parse_buffer[
     Returns:
         Frame: The parsed WebSocket frame.
     """
-    if protocol.get_discard_sent() or protocol.get_state() not in (OPEN, CLOSING):
+    var frame = Frame(OpCode.OP_BINARY, Bytes())
+    if not parse_into[gen_mask_func=gen_mask_func](protocol, frame):
         return None
-    var reader_ptr = protocol.get_reader_ptr()
+    if emit:
+        protocol.add_event(frame.copy())
+    return frame^
+
+
+def parse_into[
+    T: Protocol,
+    gen_mask_func: def() thin -> Bytes = gen_mask,
+](mut protocol: T, mut frame: Frame) raises -> Bool:
+    """Decode into reusable storage, including all control and error handling."""
+    if protocol.get_discard_sent() or protocol.get_state() not in (OPEN, CLOSING):
+        return False
     try:
-        var is_masked = T.side == SERVER
-        var optional_frame = Frame.parse(
-            reader_ptr,
-            mask=is_masked,
-            max_size=protocol.remaining_size(),
-            compression=protocol.compression_active(),
-            continuation=Int(Bool(protocol.get_curr_size())),
-        )
-        if optional_frame:
-            protocol.decode_frame(optional_frame.value())
-            receive_frame[gen_mask_func=gen_mask_func](
-                protocol, optional_frame.value()
-            )
-            if emit:
-                protocol.add_event(optional_frame.value().copy())
-        return optional_frame^
+        if not Frame.parse_into(
+            protocol.get_reader_ptr()[], frame, T.side == SERVER,
+            protocol.remaining_size(), protocol.compression_active(),
+            Int(Bool(protocol.get_curr_size())),
+        ):
+            return False
+        protocol.decode_frame(frame)
+        receive_frame[gen_mask_func=gen_mask_func](protocol, frame)
+        return True
     except error:
         # A short fixed reason always fits in a control frame.
         var code = CloseCode.CLOSE_CODE_PROTOCOL_ERROR
@@ -255,7 +260,7 @@ def parse_buffer[
         fail[gen_mask_func=gen_mask_func](protocol, code, reason)
         protocol.set_parser_exc(error)
 
-    return None
+    return False
 
 
 def receive_frame[

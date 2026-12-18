@@ -348,7 +348,6 @@ by the packaging CI.
 
 ```mojo
 from std.collections import Span
-from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.sync.server import Router, Server, WSConnection
 
 
@@ -357,7 +356,7 @@ def echo(mut connection: WSConnection, message: Span[Byte, _]) raises:
     if connection.is_text():
         connection.send_text(String(from_utf8=message))
     else:
-        connection.send_binary(Bytes(message))
+        connection.send_binary(message)
 
 
 def uppercase(mut connection: WSConnection, message: Span[Byte, _]) raises:
@@ -414,6 +413,13 @@ frame. Handle it before the next pull. Drain `protocol.data_to_send()` after
 each step, including when a parse error generates a Close, and flush all output
 before honoring `protocol.get_eof_sent()`. The lower-level `receive_data` and
 `events_received` interface remains available for batch frame inspection.
+
+For reusable payload storage, pass a mutable `Frame` to
+`stream.pull_into(protocol, frame)`. A true result makes the frame available
+until the next call. Copy any bytes that must outlive the callback.
+`WSConnection.send_binary` accepts both `Bytes` and a borrowed byte span.
+It queues the message before returning, so a callback can pass its input
+span directly.
 
 The stream processes messages in wire order, including when Upgrade, several
 messages and Close arrive in a single read. A Ping between fragments produces
@@ -493,10 +499,16 @@ workers are notified and joined before their contexts are released.
 `serve_forever()` then supervises the group and reports worker failures. A worker
 failure stops the other workers instead of silently reducing server capacity.
 
-Each reactor keeps one indexed deadline per connection. Only ready and expired
-connections require work during a normal turn. Buffered TLS plaintext has a
-separate ready list. The io_uring backend indexes live watches and rearms
-only changed or completed slots.
+Each reactor keeps one indexed deadline per connection. Earlier deadlines
+update the heap immediately. When activity extends an idle deadline, the
+reactor checks the new deadline when the old entry comes due. A local ready
+list schedules buffered frames and TLS plaintext without another socket
+event. The io_uring backend rearms only changed or completed watches.
+
+Each worker reuses a 64 KiB receive buffer and frame storage across connections.
+When a large plain TCP queue grows, the reactor can send its two segments
+together with `sendmsg`. Short writes advance only the accepted prefix.
+TLS connections keep a contiguous queue for OpenSSL retries.
 
 ### Configuration
 
@@ -532,9 +544,16 @@ server.serve_forever()
   It charges output buffers, partial input and fragment buffers, mailbox payloads
   and batches in progress. Pending data reserves 127 bytes for a final Close.
   The service rejects excess commands and isolates overflowing connections.
-  Per-connection metadata, fixed task slots, temporary codec buffers, socket
-  buffers and OpenSSL allocations are outside this limit.
+  Small drained output buffers remain charged while cached. Each connection
+  can retain at most 1 KiB this way, with a combined cache allowance of at
+  most one eighth of the budget across all configured connection slots.
+  Per-connection metadata, worker scratch space, fixed task slots, temporary
+  codec buffers, socket buffers and OpenSSL allocations are outside this limit.
 - `max_pending_bytes` limits unsent application output on one connection.
+  The reactor pauses input between messages when pending bytes reach 75% of
+  this limit (rounded up) or 256 KiB, whichever is smaller. It resumes at
+  half that threshold and processes buffered frames first. A single callback
+  can still exceed the hard limit, in which case the send raises an error.
 - `task_queue_capacity`: maximum pending commands per worker. Each payload is
   limited by `max_request_body_size`; one additional bounded consumer batch may
   be in progress. Queue capacity does not reserve payload memory in advance.
@@ -730,7 +749,6 @@ uses disabled-backend stubs and has no OpenSSL symbol dependencies. Attempting
 
 ```mojo
 from std.collections import Span
-from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.sync.server import Router, Server, WSConnection
 from mojolt.websockets.tls import TLSServerConfig
 
@@ -739,7 +757,7 @@ def echo(mut connection: WSConnection, message: Span[Byte, _]) raises:
     if connection.is_text():
         connection.send_text(String(from_utf8=message))
     else:
-        connection.send_binary(Bytes(message))
+        connection.send_binary(message)
 
 
 def main() raises:

@@ -41,6 +41,13 @@ struct Reservation(Movable):
     def __deinit__(deinit self):
         self.budget.release(self.size)
 
+    def absorb(mut self, mut other: Reservation) raises:
+        """Move an existing charge without releasing it to competing producers."""
+        if self.budget._used.ptr() != other.budget._used.ptr():
+            raise Error("Cannot transfer a reservation across queue budgets")
+        self.size += other.size
+        other.size = 0
+
     def resize(mut self, size: Int) -> Bool:
         var delta = size - self.size
         if delta > 0 and not self.budget.reserve(delta):

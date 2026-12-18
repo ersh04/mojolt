@@ -325,16 +325,54 @@ class ServerIntegration(unittest.TestCase):
 
     def test_slow_reader_does_not_block_other_clients(self):
         slow = self.ws()
-        slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-        wire = frame(b"a" * 1048576)
-        try:
-            for _ in range(8):
-                slow.sock.sendall(wire)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+        slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+        payload = bytes(range(256)) * 2048
+        wire = frame(payload)
+        errors = []
+
+        def send_batch():
+            try:
+                for _ in range(16):
+                    slow.sock.sendall(wire)
+                slow.sock.sendall(frame(b"last") + frame(b"", 8))
+            except OSError as error:
+                errors.append(error)
+
+        sender = threading.Thread(target=send_batch, daemon=True)
+        sender.start()
+        self.assertTrue(select.select([slow.sock], [], [], 2)[0])
+        time.sleep(.05)
         peer = self.ws()
         peer.sock.sendall(frame(b"responsive"))
         self.assertEqual(peer.recv_frame(), (2, b"responsive"))
+        for _ in range(16):
+            self.assertEqual(slow.recv_frame(), (2, payload))
+        self.assertEqual(slow.recv_frame(), (2, b"last"))
+        self.assertEqual(slow.recv_frame(), (8, b""))
+        sender.join(timeout=3)
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(errors, [])
+
+    def test_resume_buffered_frames_before_half_close(self):
+        peer = self.ws()
+        payload = b"a" * 262144
+        tail = frame(b"start", 1, fin=False) + frame(b"ping", 9) + frame(b"end", 0)
+        peer.sock.sendall(frame(payload) + tail + frame(b"", 8))
+        peer.sock.shutdown(socket.SHUT_WR)
+        self.assertEqual(peer.recv_frame(), (2, payload))
+        self.assertEqual(peer.recv_frame(), (10, b"ping"))
+        self.assertEqual(peer.recv_frame(), (1, b"startend"))
+        self.assertEqual(peer.recv_frame(), (8, b""))
+        self.assertEqual(peer.sock.recv(1), b"")
+
+    def test_gathered_output_preserves_frame_order(self):
+        peer = self.ws()
+        messages = [bytes([index]) * 20000 for index in range(21)]
+        peer.sock.sendall(b"".join(frame(message) for message in messages) + frame(b"", 8))
+        for message in messages:
+            self.assertEqual(peer.recv_frame(), (2, message))
+        self.assertEqual(peer.recv_frame(), (8, b""))
 
     def test_mojo_client(self):
         result = subprocess.run([str(BUILD / "client-fixture"), f"ws://127.0.0.1:{self.port}?token=test"], capture_output=True, text=True, timeout=5)

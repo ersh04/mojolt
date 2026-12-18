@@ -10,9 +10,18 @@ from mojolt.websockets.treading.budget import QueueBudget, Reservation
 from std.ffi import external_call
 from std.memory import ArcPointer, Pointer
 from mojolt.websockets.aliases import Bytes
+from mojolt.websockets.frames import MAX_CLOSE_REASON_BYTES
 from mojolt.websockets.treading.mutex import Mutex
 from mojolt.websockets.treading.notification import Notification
 from mojolt.websockets.utils.bytes import str_to_bytes
+
+
+struct WorkerStatus:
+    comptime STARTING = 0
+    comptime READY = 1
+    comptime FINISHED = 2
+    comptime FAILED = 3
+
 
 comptime TASK_TEXT = 1
 comptime TASK_BINARY = 2
@@ -72,7 +81,7 @@ struct MailboxState(Movable):
         self.max_payload_bytes = max_payload_bytes
         self.reload_requested = False
         self.stopping = False
-        self.status = 0
+        self.status = WorkerStatus.STARTING
         self.error = ""
 
 
@@ -104,13 +113,13 @@ struct WorkerControl(Movable):
             ref state = self.state[]
             if (
                 state.stopping
-                or state.status >= 2
+                or state.status >= WorkerStatus.FINISHED
                 or len(state.tasks) >= state.capacity
             ):
                 return False
             if (
                 len(task.payload) > state.max_payload_bytes
-                or task.reason.byte_length() > 123
+                or task.reason.byte_length() > MAX_CLOSE_REASON_BYTES
             ):
                 return False
             var reservation = Reservation(self.budget)
@@ -144,7 +153,7 @@ struct WorkerControl(Movable):
         self.mutex.acquire()
         try:
             ref state = self.state[]
-            if not state.stopping and state.status < 2:
+            if not state.stopping and state.status < WorkerStatus.FINISHED:
                 state.stopping = True
                 state.wake.signal()
         finally:
@@ -169,7 +178,7 @@ struct WorkerControl(Movable):
     def mark_ready(self) raises:
         """Publish resource initialization success under the mutex."""
         self.mutex.acquire()
-        self.state[].status = 1
+        self.state[].status = WorkerStatus.READY
         self.mutex.release()
 
     def snapshot(self) raises -> Tuple[Int, Bool, String]:
@@ -187,7 +196,7 @@ struct WorkerControl(Movable):
         try:
             ref state = self.state[]
             state.stopping = True
-            state.status = 3 if error else 2
+            state.status = WorkerStatus.FAILED if error else WorkerStatus.FINISHED
             state.error = error
             state.tasks.clear()
             state.wake.owner.close()

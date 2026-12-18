@@ -12,6 +12,27 @@ from mojolt.websockets.aliases import MAGIC_CONSTANT
 from mojolt.websockets.utils.sha1 import sha1_digest_string
 
 
+struct Handshake:
+    """Wire values for the RFC 6455 opening handshake."""
+    comptime METHOD = "GET"
+    comptime VERSION = "13"
+    comptime KEY_BYTES = 16
+    comptime PROTOCOL = "websocket"
+    comptime CONNECTION = "Connection"
+    comptime UPGRADE = "Upgrade"
+    comptime ORIGIN = "Origin"
+    comptime KEY = "Sec-WebSocket-Key"
+    comptime ACCEPT = "Sec-WebSocket-Accept"
+    comptime VERSION_HEADER = "Sec-WebSocket-Version"
+    comptime SUBPROTOCOL = "Sec-WebSocket-Protocol"
+    comptime EXTENSIONS = "Sec-WebSocket-Extensions"
+    comptime DATE = "Date"
+    comptime CLOSE = "close"
+    comptime CONTENT_LENGTH = "Content-Length"
+    comptime CONTENT_TYPE = "Content-type"
+    comptime REJECTION_TYPE = "text/plain; charset=utf-8"
+
+
 def ws_accept_key(key: String) raises -> String:
     # Pass the binary SHA-1 digest to base64 without converting it to UTF-8
     var digest = sha1_digest_string(key + MAGIC_CONSTANT)

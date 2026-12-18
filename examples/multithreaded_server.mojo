@@ -1,6 +1,5 @@
 """Run an echo server with one independent reactor per available logical CPU."""
 from std.collections import Span
-from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.sync.server import Router, Server, WSConnection
 
 
@@ -13,7 +12,7 @@ def echo(mut connection: WSConnection, data: Span[Byte, _]) raises:
         else:
             connection.send_text(text)
     else:
-        connection.send_binary(Bytes(data))
+        connection.send_binary(data)
 
 
 def main() raises:

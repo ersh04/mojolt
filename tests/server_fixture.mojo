@@ -15,7 +15,7 @@ def echo(mut conn: WSConnection, data: Span[Byte, _]) raises:
         else:
             conn.send_text(text)
     else:
-        conn.send_binary(Bytes(data))
+        conn.send_binary(data)
 
 
 def uppercase(mut connection: WSConnection, message: Span[Byte, _]) raises:

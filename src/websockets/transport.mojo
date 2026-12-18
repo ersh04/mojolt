@@ -8,7 +8,55 @@ from std.collections import Span
 from std.ffi import external_call
 from std.memory import OptionalPointer
 from mojolt.websockets.aliases import Bytes, DEFAULT_BUFFER_SIZE
+from mojolt.websockets.server_constants import ServerDefaults
 from mojolt.websockets.tls import TLSContext, TLSHandle, tls_error
+
+
+# These values match the native Linux readiness and transport interfaces.
+comptime READ_EOF = 0
+comptime WOULD_BLOCK = -2
+comptime TLS_RETRY = -3
+comptime MAX_POLL_TIMEOUT_MS = 2_147_483_647
+comptime POLL_BATCH_SIZE = 128
+
+
+struct PollEvent:
+    comptime NONE = 0
+    comptime READ = 0x001
+    comptime WRITE = 0x004
+    comptime ERROR = 0x008
+    comptime HANGUP = 0x010
+    comptime READ_HANGUP = 0x2000
+    comptime READ_OR_EOF = Self.READ | Self.READ_HANGUP | Self.HANGUP
+
+
+struct PollOp:
+    comptime ADD = 1
+    comptime DELETE = 2
+    comptime MODIFY = 3
+
+
+struct IOBackend:
+    comptime EPOLL = "epoll"
+    comptime URING = "io_uring"
+    comptime AUTO = "auto"
+    comptime DEFAULT = Self.EPOLL
+    comptime MIN_ENTRIES = 2
+    comptime MAX_ENTRIES = 32768
+    comptime MAX_CONNECTIONS = 32768
+
+    @staticmethod
+    def supported(backend: String) -> Bool:
+        return backend in (IOBackend.EPOLL, IOBackend.URING, IOBackend.AUTO)
+
+    @staticmethod
+    def valid_entries(entries: Int) -> Bool:
+        return IOBackend.MIN_ENTRIES <= entries <= IOBackend.MAX_ENTRIES
+
+    @staticmethod
+    def check_capacity(backend: String, connections: Int) raises:
+        if backend != IOBackend.EPOLL and connections > IOBackend.MAX_CONNECTIONS:
+            raise Error("io_uring supports at most ", IOBackend.MAX_CONNECTIONS, " connections per worker")
 
 
 def now_ms() -> Int:
@@ -45,7 +93,7 @@ struct Transport(Movable):
         if result < 0:
             raise transport_error("getsockname")
         return Int(result)
-    def listen(mut self, var host: String, port: Int, reuse_port: Bool = False, backlog: Int = 128) raises:
+    def listen(mut self, var host: String, port: Int, reuse_port: Bool = False, backlog: Int = ServerDefaults.BACKLOG) raises:
         if port < 0 or port > 65535 or backlog < 1:
             raise Error("Invalid port")
         var fd = external_call["ws_listen_config", Int32](host.as_c_string_span(), Int32(port), Int32(reuse_port), Int32(backlog))
@@ -81,13 +129,13 @@ struct Transport(Movable):
     def pending_plaintext(self) -> Int:
         return Int(external_call["ws_tls_pending", Int32](self._tls)) if self._tls else 0
     def read_wait(self) -> UInt32:
-        return UInt32(external_call["ws_tls_read_wait", Int32](self._tls)) if self._tls else 1
+        return UInt32(external_call["ws_tls_read_wait", Int32](self._tls)) if self._tls else PollEvent.READ
     def write_wait(self) -> UInt32:
-        return UInt32(external_call["ws_tls_write_wait", Int32](self._tls)) if self._tls else 0
+        return UInt32(external_call["ws_tls_write_wait", Int32](self._tls)) if self._tls else PollEvent.NONE
     def interest(self, writing: Bool = False) -> UInt32:
         if self._tls:
             return UInt32(external_call["ws_tls_interest", Int32](self._tls, Int32(writing)))
-        return UInt32(1 | (4 if writing else 0))
+        return UInt32(PollEvent.READ | (PollEvent.WRITE if writing else PollEvent.NONE))
     def handshake_step(self) raises -> Bool:
         if not self._tls:
             return True
@@ -97,7 +145,7 @@ struct Transport(Movable):
         return status == 1
     def handshake(self, deadline: Int) raises:
         while not self.handshake_step():
-            self.wait(self.interest() == 4, deadline)
+            self.wait(self.interest() == PollEvent.WRITE, deadline)
         if now_ms() >= deadline:
             raise Error("TLS handshake timeout")
     def shutdown_step(self) raises -> Bool:
@@ -109,23 +157,32 @@ struct Transport(Movable):
         return status == 1
     def finish(self, deadline: Int) raises:
         while not self.shutdown_step():
-            self.wait(self.interest() == 4, deadline)
+            self.wait(self.interest() == PollEvent.WRITE, deadline)
     def try_read(self, mut buffer: Bytes) raises -> Int:
         # C writes into initialized storage; only the filled prefix reaches the caller.
         buffer.resize(DEFAULT_BUFFER_SIZE, fill=0)
+        try:
+            var count = self.try_read_into(buffer)
+            buffer.resize(max(count, 0), fill=0)
+            return count
+        except error:
+            buffer.clear()
+            raise error
+    def try_read_into(self, mut buffer: Bytes) raises -> Int:
+        """Fill an initialized buffer without resizing it. Only the returned prefix is valid."""
+        if not buffer:
+            raise Error("Empty read buffer")
         var count: Int
         if self._tls:
             count = external_call["ws_tls_read", Int](self._tls, buffer.unsafe_ptr(), len(buffer))
         else:
             count = external_call["ws_recv", Int](self.fd, buffer.unsafe_ptr(), len(buffer))
         if count < 0:
-            buffer.clear()
-            if count == -2 or count == -3:
-                return -2
+            if count == WOULD_BLOCK or count == TLS_RETRY:
+                return WOULD_BLOCK
             if self._tls:
                 raise tls_error(self._tls)
             raise transport_error("recv")
-        buffer.resize(count, fill=0)
         return count
     def try_write(self, data: Span[Byte, _]) raises -> Int:
         var count: Int
@@ -137,14 +194,24 @@ struct Transport(Movable):
             if self._tls:
                 raise tls_error(self._tls)
             raise transport_error("send")
-        return -2 if count == -3 else count
+        return WOULD_BLOCK if count == TLS_RETRY else count
+    def try_writev(self, first: Span[Byte, _], second: Span[Byte, _]) raises -> Int:
+        """Send two consecutive queue segments in one syscall on plain TCP."""
+        if self._tls or not len(second):
+            return self.try_write(first)
+        var count = external_call["ws_sendv", Int](
+            self.fd, first.unsafe_ptr(), len(first), second.unsafe_ptr(), len(second)
+        )
+        if count == -1:
+            raise transport_error("sendmsg")
+        return count
     def wait(self, writing: Bool, deadline: Int) raises:
         # Retries and interruptions share one absolute deadline.
         while True:
             var remaining = deadline - now_ms()
             if remaining <= 0:
                 raise Error("Timeout")
-            var result = external_call["ws_poll", Int32](self.fd, Int32(writing), Int32(min(remaining, 2147483647)))
+            var result = external_call["ws_poll", Int32](self.fd, Int32(writing), Int32(min(remaining, MAX_POLL_TIMEOUT_MS)))
             if result > 0:
                 return
             if result == 0:
@@ -155,9 +222,9 @@ struct Transport(Movable):
         var deadline = now_ms() + timeout_ms
         while True:
             var count = self.try_read(buffer)
-            if count != -2:
+            if count != WOULD_BLOCK:
                 return count
-            self.wait(self.read_wait() == 4, deadline)
+            self.wait(self.read_wait() == PollEvent.WRITE, deadline)
     def write(self, data: Bytes, timeout_ms: Int = 30000) raises -> Int:
         # The server uses try_write and a queue; this waiting facade belongs to the client.
         var deadline = now_ms() + timeout_ms
@@ -166,8 +233,8 @@ struct Transport(Movable):
             if now_ms() >= deadline:
                 raise Error("Timeout")
             var count = self.try_write(data[offset:])
-            if count == -2:
-                self.wait(self.write_wait() != 1, deadline)
+            if count == WOULD_BLOCK:
+                self.wait(self.write_wait() != PollEvent.READ, deadline)
             elif count <= 0:
                 raise Error("send made no progress")
             else:
@@ -187,25 +254,24 @@ struct Poller(Movable):
     var ids: List[UInt64]
     var flags: List[UInt32]
 
-    def __init__(out self, io_backend: String = "epoll", max_connections: Int = 1024, io_uring_entries: Int = 256) raises:
-        if io_backend not in ("epoll", "io_uring", "auto"):
+    def __init__(out self, io_backend: String = IOBackend.DEFAULT, max_connections: Int = ServerDefaults.MAX_CONNECTIONS, io_uring_entries: Int = ServerDefaults.IO_URING_ENTRIES) raises:
+        if not IOBackend.supported(io_backend):
             raise Error("Expected io_backend epoll, io_uring, or auto")
-        if io_uring_entries < 2 or io_uring_entries > 32768 or max_connections < 1:
+        if not IOBackend.valid_entries(io_uring_entries) or max_connections <= 0:
             raise Error("Invalid io_uring limits")
+        IOBackend.check_capacity(io_backend, max_connections)
         var fd = external_call["ws_epoll_create", Int32]()
         if fd < 0:
             raise transport_error("epoll_create1")
         self.owner = Transport(fd)
         self._uring = None
-        self.ids = List[UInt64](length=128, fill=0)
-        self.flags = List[UInt32](length=128, fill=0)
-        if io_backend != "epoll":
-            if max_connections > 32768:
-                raise Error("io_uring supports at most 32768 connections per worker")
+        self.ids = List[UInt64](length=POLL_BATCH_SIZE, fill=0)
+        self.flags = List[UInt32](length=POLL_BATCH_SIZE, fill=0)
+        if io_backend != IOBackend.EPOLL:
             self._uring = external_call["ws_uring_new", OptionalPointer[UInt8, MutUntrackedOrigin]](fd, UInt32(io_uring_entries), UInt32(max_connections))
             if not self._uring:
                 var error = external_call["ws_errno", Int32]()
-                if io_backend != "auto" or external_call["ws_uring_fallback_error", Int32](error) == 0:
+                if io_backend != IOBackend.AUTO or external_call["ws_uring_fallback_error", Int32](error) == 0:
                     raise Error("io_uring initialization: errno=", error)
 
     def __deinit__(deinit self):
@@ -240,9 +306,9 @@ struct Poller(Movable):
     def wait(mut self, timeout_ms: Int) raises -> Int:
         var count: Int32
         if self._uring:
-            count = external_call["ws_uring_wait", Int32](self._uring, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(128), Int32(timeout_ms))
+            count = external_call["ws_uring_wait", Int32](self._uring, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(len(self.ids)), Int32(timeout_ms))
         else:
-            count = external_call["ws_epoll_wait", Int32](self.owner.fd, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(128), Int32(timeout_ms))
+            count = external_call["ws_epoll_wait", Int32](self.owner.fd, self.ids.unsafe_ptr(), self.flags.unsafe_ptr(), Int32(len(self.ids)), Int32(timeout_ms))
         if count == -1:
             raise transport_error("reactor wait")
         return max(0, Int(count))

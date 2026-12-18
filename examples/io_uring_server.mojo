@@ -1,7 +1,6 @@
 """Run the WebSocket server with io_uring notifications via eventfd and epoll."""
 from std.collections import Span
 from std.sys import argv
-from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.sync.server import Router, Server, WSConnection
 
 
@@ -13,7 +12,7 @@ def echo(mut connection: WSConnection, message: Span[Byte, _]) raises:
         else:
             connection.send_text(text)
     else:
-        connection.send_binary(Bytes(message))
+        connection.send_binary(message)
 
 
 def main() raises:

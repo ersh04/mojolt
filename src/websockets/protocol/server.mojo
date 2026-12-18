@@ -13,28 +13,32 @@ from std.memory import Pointer
 from mojolt.websockets.utils.uri import URI
 from mojolt.websockets.utils.utf8 import UTF8Validator
 from std.base64 import b64encode
-from std.collections import Optional
+from std.collections import Optional, Span
 from mojolt.websockets.aliases import (
     Bytes,
     DEFAULT_MAX_REQUEST_BODY_SIZE,
-    DEFAULT_BUFFER_SIZE,
     MAGIC_CONSTANT,
 )
 from mojolt.websockets.http import (
     get_date_timestamp,
     encode,
     Header,
+    HeaderKey,
+    StatusCode,
+    StatusText,
     Headers,
     has_token,
     HTTPRequest,
     HTTPResponse,
 )
-from mojolt.websockets.frames import Frame, Close
+from mojolt.websockets.frames import Frame, Close, OpCode
+from mojolt.websockets.server_constants import ServerDefaults
 from mojolt.websockets.protocol.negotiation import Negotiation, DEFLATE, supports_deflate, protocol_list
 from mojolt.websockets.logger import logger
 from mojolt.websockets.streams import StreamReader
 from mojolt.websockets.utils.bytes import b64decode, gen_mask, str_to_bytes
-from mojolt.websockets.utils.handshake import ws_accept_key
+from mojolt.websockets.utils.handshake import Handshake, ws_accept_key
+from mojolt.websockets.utils.string import HTTP11
 
 from mojolt.websockets.protocol import (
     CONNECTING,
@@ -86,7 +90,13 @@ struct ServerProtocol(Copyable, Movable, Protocol):
     var eof_sent: Bool
     var discard_sent: Bool
 
-    def __init__(out self, origins: Optional[List[String]] = None, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, max_header_size: Int = 65536, *, subprotocols: List[String] = List[String](), compression: Bool = False):
+    def __init__(
+        out self, origins: Optional[List[String]] = None,
+        max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE,
+        max_header_size: Int = ServerDefaults.MAX_HEADER_BYTES,
+        *, subprotocols: List[String] = List[String](),
+        compression: Bool = ServerDefaults.COMPRESSION,
+    ):
         self.origins = origins.copy()
         self.negotiation = Negotiation(subprotocols, compression)
         self.reader = StreamReader()
@@ -315,92 +325,91 @@ struct ServerProtocol(Copyable, Movable, Protocol):
             request: The HTTP request to accept.
         """
         try:
-            if request.method != "GET" or request.protocol != "HTTP/1.1":
+            if request.method != Handshake.METHOD or request.protocol != HTTP11:
                 raise Error("InvalidHTTP: expected GET HTTP/1.1")
-            if "Host" not in request.headers or not request.headers["Host"]:
+            if HeaderKey.HOST not in request.headers or not request.headers[HeaderKey.HOST]:
                 raise Error("InvalidHeader: missing Host")
-            var host = request.headers["Host"]
+            var host = request.headers[HeaderKey.HOST]
             if "@" in host or "/" in host or "?" in host or "," in host:
                 raise Error("InvalidHeader: Host")
             _ = URI.parse("http://" + host)
-            if "Transfer-Encoding" in request.headers or request.headers.content_length() != 0:
+            if HeaderKey.TRANSFER_ENCODING in request.headers or request.headers.content_length() != 0:
                 raise Error("InvalidHTTP: handshake body is not supported")
-            if "Upgrade" not in request.headers:
+            if Handshake.UPGRADE not in request.headers:
                 raise Error(
                     'Request headers do not contain an "upgrade" header'
                 )
 
-            if "Connection" not in request.headers:
+            if Handshake.CONNECTION not in request.headers:
                 raise Error(
                     'Request headers do not contain an "connection" header'
                 )
 
-            if not has_token(request.headers["connection"], "upgrade"):
+            if not has_token(request.headers[HeaderKey.CONNECTION], Handshake.UPGRADE):
                 raise Error('Request "connection" header is not "upgrade"')
 
-            if not has_token(request.headers["upgrade"], "websocket"):
+            if not has_token(request.headers[Handshake.UPGRADE], Handshake.PROTOCOL):
                 raise Error('Request "upgrade" header is not "websocket"')
 
-            if "Sec-WebSocket-Key" not in request.headers:
+            if Handshake.KEY not in request.headers:
                 raise Error('Missing "Sec-WebSocket-Key" header.')
 
-            if "Sec-WebSocket-Version" not in request.headers:
+            if Handshake.VERSION_HEADER not in request.headers:
                 raise Error('Missing "Sec-WebSocket-Version" header.')
 
-            if request.headers["Sec-WebSocket-Version"] != "13":
-                var rejection = self.reject[date_func=date_func](400, "Bad Request", "Unsupported WebSocket version")
-                rejection.headers["Sec-WebSocket-Version"] = "13"
+            if request.headers[Handshake.VERSION_HEADER] != Handshake.VERSION:
+                var rejection = self.reject[date_func=date_func](
+                    StatusCode.BAD_REQUEST, StatusText.BAD_REQUEST, "Unsupported WebSocket version"
+                )
+                rejection.headers[Handshake.VERSION_HEADER] = Handshake.VERSION
                 self.set_handshake_exc(Error("Unsupported WebSocket version"))
                 return rejection^
 
-            if self.origins is not None and "Origin" not in request.headers:
+            if self.origins is not None and Handshake.ORIGIN not in request.headers:
                 raise Error('Missing "Origin" header.')
 
-            if self.origins is not None and "Origin" in request.headers:
-                if request.headers["Origin"] not in self.origins.value():
+            if self.origins is not None and Handshake.ORIGIN in request.headers:
+                if request.headers[Handshake.ORIGIN] not in self.origins.value():
                     raise Error(
                         'Invalid "Origin" header: ' + request.headers["Origin"]
                     )
 
-            if "Sec-WebSocket-Protocol" in request.headers:
-                var offered = protocol_list(request.headers["Sec-WebSocket-Protocol"])
+            if Handshake.SUBPROTOCOL in request.headers:
+                var offered = protocol_list(request.headers[Handshake.SUBPROTOCOL])
                 for name in self.negotiation.protocols:
                     if name in offered:
                         self.negotiation.selected = name
                         break
-            if "Sec-WebSocket-Extensions" in request.headers:
-                var compatible = supports_deflate(request.headers["Sec-WebSocket-Extensions"], False)
+            if Handshake.EXTENSIONS in request.headers:
+                var compatible = supports_deflate(request.headers[Handshake.EXTENSIONS], False)
                 self.negotiation.active = self.negotiation.compression and compatible
 
-            # The decoded key must contain exactly 16 bytes.
             var decoded_key = b64decode[validate=True](
-                request.headers["Sec-WebSocket-Key"]
+                request.headers[Handshake.KEY]
             )
-            if len(decoded_key) != 16:
-                raise Error("Sec-WebSocket-Key must decode to 16 bytes")
+            if len(decoded_key) != Handshake.KEY_BYTES:
+                raise Error("Sec-WebSocket-Key must decode to ", Handshake.KEY_BYTES, " bytes")
         except exc:
             self.set_handshake_exc(exc)
             var body = String(exc)
-            var status_code = 400
-            var status_text = "Bad Request"
             return self.reject[date_func=date_func](
-                status_code, status_text, body
+                StatusCode.BAD_REQUEST, StatusText.BAD_REQUEST, body
             )
 
-        var key = request.headers["Sec-WebSocket-Key"]
+        var key = request.headers[Handshake.KEY]
         var accept_encoded = ws_accept_key(key)
         var headers = Headers(
-            Header("Date", date_func()),
-            Header("Upgrade", "websocket"),
-            Header("Connection", "Upgrade"),
-            Header("Sec-WebSocket-Accept", accept_encoded),
+            Header(Handshake.DATE, date_func()),
+            Header(Handshake.UPGRADE, Handshake.PROTOCOL),
+            Header(Handshake.CONNECTION, Handshake.UPGRADE),
+            Header(Handshake.ACCEPT, accept_encoded),
         )
         if self.negotiation.selected:
-            headers["Sec-WebSocket-Protocol"] = self.negotiation.selected
+            headers[Handshake.SUBPROTOCOL] = self.negotiation.selected
         if self.negotiation.active:
-            headers["Sec-WebSocket-Extensions"] = DEFLATE
+            headers[Handshake.EXTENSIONS] = DEFLATE
 
-        return HTTPResponse(101, "Switching Protocols", headers, Bytes())
+        return HTTPResponse(StatusCode.SWITCHING_PROTOCOLS, StatusText.SWITCHING_PROTOCOLS, headers, Bytes())
 
     def send_response(mut self, response: HTTPResponse) raises -> None:
         """
@@ -414,7 +423,7 @@ struct ServerProtocol(Copyable, Movable, Protocol):
             raise Error("InvalidState: response already sent")
         self.write_data(encode(response.copy()))
 
-        if response.status_code == 101:
+        if response.status_code == StatusCode.SWITCHING_PROTOCOLS:
             self.set_state(OPEN)
         else:
             # handshake_exc may be already set if accept() encountered an error.
@@ -444,10 +453,10 @@ struct ServerProtocol(Copyable, Movable, Protocol):
             The HTTP response to send to the client.
         """
         var headers = Headers(
-            Header("Date", date_func()),
-            Header("Connection", "close"),
-            Header("Content-Length", String(body.byte_length())),
-            Header("Content-type", "text/plain; charset=utf-8"),
+            Header(Handshake.DATE, date_func()),
+            Header(Handshake.CONNECTION, Handshake.CLOSE),
+            Header(Handshake.CONTENT_LENGTH, String(body.byte_length())),
+            Header(Handshake.CONTENT_TYPE, Handshake.REJECTION_TYPE),
         )
         return HTTPResponse(
             status_code, status_text, headers, str_to_bytes(body)
@@ -475,12 +484,12 @@ struct ServerProtocol(Copyable, Movable, Protocol):
         if not frame.is_data():
             return
         # Reject fragmentation errors before changing the UTF-8 decoder state.
-        if (frame.opcode == 0) != Bool(self.curr_size):
+        if (frame.opcode == OpCode.OP_CONT) != Bool(self.curr_size):
             raise Error("ProtocolError: invalid incoming fragmentation")
         if len(frame.data) > self.remaining_size():
             raise Error("PayloadTooBig")
-        if frame.opcode == 1 or frame.opcode == 2:
-            self.incoming_text = frame.opcode == 1
+        if frame.opcode == OpCode.OP_TEXT or frame.opcode == OpCode.OP_BINARY:
+            self.incoming_text = frame.opcode == OpCode.OP_TEXT
             self.incoming_utf8 = UTF8Validator()
         if self.incoming_text:
             self.incoming_utf8.feed(frame.data, frame.fin)
@@ -488,21 +497,26 @@ struct ServerProtocol(Copyable, Movable, Protocol):
     def validate_outgoing(mut self, frame: Frame) raises:
         if not frame.is_data():
             return
+        self.validate_payload(frame.opcode, frame.data[:], frame.fin)
+
+    def validate_payload(mut self, opcode: Int, data: Span[Byte, _], fin: Bool) raises:
+        if self.get_eof_sent() or self.get_discard_sent():
+            raise Error("ProtocolError: connection already terminated")
         if self.state != OPEN:
             raise Error("InvalidState: connection is not open")
-        if (frame.opcode == 0) != self.expect_cont_frame:
+        if (opcode == OpCode.OP_CONT) != self.expect_cont_frame:
             raise Error("ProtocolError: invalid outgoing fragmentation")
         var size = self.outgoing_size if self.expect_cont_frame else 0
-        if len(frame.data) > self.max_size - size:
+        if len(data) > self.max_size - size:
             raise Error("PayloadTooBig")
-        var text = self.outgoing_text if frame.opcode == 0 else frame.opcode == 1
-        var validator = self.outgoing_utf8.copy() if frame.opcode == 0 else UTF8Validator()
+        var text = self.outgoing_text if opcode == OpCode.OP_CONT else opcode == OpCode.OP_TEXT
+        var validator = self.outgoing_utf8.copy() if opcode == OpCode.OP_CONT else UTF8Validator()
         if text:
-            validator.feed(frame.data, frame.fin)
+            validator.feed_span(data, fin)
         self.outgoing_utf8 = validator^
         self.outgoing_text = text
-        self.outgoing_size = 0 if frame.fin else size + len(frame.data)
-        self.expect_cont_frame = not frame.fin
+        self.outgoing_size = 0 if fin else size + len(data)
+        self.expect_cont_frame = not fin
 
     def handshake_scan_position(self) -> Int:
         return self.handshake_scan

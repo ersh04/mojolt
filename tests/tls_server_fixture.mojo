@@ -1,7 +1,6 @@
 """Exercise TLS, connection worker ownership, and queued commands."""
 from std.collections import Span
 from std.sys import argv
-from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.sync.server import Router, Server, WSConnection
 from mojolt.websockets.tls import TLSServerConfig
 
@@ -24,7 +23,7 @@ def echo(mut connection: WSConnection, data: Span[Byte, _]) raises:
         else:
             connection.send_text(text)
     else:
-        connection.send_binary(Bytes(data))
+        connection.send_binary(data)
 
 
 def main() raises:

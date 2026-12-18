@@ -1,13 +1,13 @@
 """An owned input buffer with an explicit read cursor and EOF flag.
 
 Returning None means more TCP bytes are needed; EOF means no more bytes will
-ever arrive. Frame parsers save and restore the cursor when input is partial.
+ever arrive. Partial frames leave the cursor unchanged.
 Consumed data is compacted by the protocol layer after each receive_data call.
 """
 
 # This code is taken from a publicly available repository distributed under the terms of the MIT license:
 # https://github.com/msaelices/mojo-websockets/blob/main/LICENSE
-from std.collections import Optional
+from std.collections import Optional, Span
 from mojolt.websockets.aliases import Bytes, DEFAULT_BUFFER_SIZE
 from mojolt.websockets.utils.bytes import EOL
 
@@ -111,6 +111,11 @@ struct StreamReader(Copyable, Movable, Streamable):
         self.offset = move.offset
         self.eof = move.eof
 
+    def incomplete(self) raises -> Bool:
+        if self.eof:
+            raise Error("EOFError: incomplete WebSocket frame")
+        return False
+
     def position(self) -> Int:
         return self.offset
 
@@ -130,9 +135,12 @@ struct StreamReader(Copyable, Movable, Streamable):
             EOFError: If the stream has ended.
 
         """
+        self.feed_span(data[:])
+
+    def feed_span(mut self, data: Span[Byte, _]) raises:
         if self.eof:
             raise Error("EOFError: stream ended")
-        self.buffer.extend(data[:])
+        self.buffer.extend(data)
 
     def advance(mut self, n: Int) -> None:
         """

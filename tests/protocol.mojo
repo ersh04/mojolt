@@ -9,7 +9,7 @@ from mojolt.websockets.http import HTTPRequest, Headers, Header, HTTPResponse, h
 from mojolt.websockets.protocol import OPEN, CLOSING, CLOSED, CONNECTING
 from mojolt.websockets.protocol.base import receive_data, receive_eof, send_text, send_binary, send_continuation, send_close
 from mojolt.websockets.protocol.messages import MessageStream
-from mojolt.websockets.treading.budget import QueueBudget
+from mojolt.websockets.treading.budget import QueueBudget, Reservation
 from mojolt.websockets.protocol.client import ClientProtocol
 from mojolt.websockets.protocol.server import ServerProtocol
 from mojolt.websockets.streams import StreamReader
@@ -440,10 +440,97 @@ def test_close_reservation_and_shared_output_limit() raises:
     assert_equal(a.outgoing[256], 136)
 
 
+def test_queue_segments_and_pressure_thresholds() raises:
+    var budget = QueueBudget(32800 + 127)
+    var connection = WSConnection(Transport(), open_server(32768), max_pending_bytes=40000, budget=budget)
+    var payload = Bytes(length=16396, fill=17)
+    connection.send_binary(payload[:])
+    connection._check_pressure()
+    assert_false(connection._paused)
+    connection.send_binary(payload)
+    connection._check_pressure()
+    assert_true(connection._paused)
+    assert_equal(connection.pending(), 32800)
+    assert_equal(budget.used(), 32927)
+    assert_equal(len(connection._front), 16400)
+    connection._front_offset = 10000
+    connection._check_pressure()
+    assert_true(connection._paused)
+    connection._front_offset = 16400
+    connection.outgoing_offset = 1400
+    connection._check_pressure()
+    assert_false(connection._paused)
+    connection.close(1000, "x" * 123)
+    assert_equal(connection.pending(), 15127)
+    assert_true(budget.used() <= budget.limit)
+
+
+def test_direct_send_respects_protocol_state() raises:
+    var connection = WSConnection(Transport(), open_server(4))
+    send_text(connection.protocol, str_to_bytes("a"), fin=False)
+    var rejected = False
+    try:
+        connection.send_binary(Bytes())
+    except:
+        rejected = True
+    assert_true(rejected)
+    send_continuation(connection.protocol, str_to_bytes("b"), True)
+    connection.send_text("done")
+    var expected = Frame(1, str_to_bytes("a"), fin=False).serialize(mask=False)
+    expected.extend(Frame(0, str_to_bytes("b")).serialize(mask=False)[:])
+    expected.extend(Frame(1, str_to_bytes("done")).serialize(mask=False)[:])
+    assert_equal(connection.outgoing, expected)
+    rejected = False
+    try:
+        connection.send_text("oversize")
+    except:
+        rejected = True
+    assert_true(rejected)
+    assert_equal(connection.outgoing, expected)
+
+
+def test_generic_stream_frame_adapter() raises:
+    var payload = Bytes(length=126, fill=83)
+    var wire = Frame(2, payload).serialize(mask=True)
+    var reader = StreamReader()
+    reader.feed_span(wire[:3])
+    assert_false(Bool(Frame.parse[StreamReader](Pointer(to=reader), mask=True)))
+    assert_equal(reader.position(), 0)
+    reader.feed_span(wire[3:])
+    var parsed = Frame.parse[StreamReader](Pointer(to=reader), mask=True)
+    assert_equal(parsed.value().data, payload)
+    assert_equal(reader.position(), len(wire))
+
+
+def test_queue_reservation_transfer() raises:
+    var budget = QueueBudget(64)
+    var output = Reservation(budget)
+    var pending = Reservation(budget)
+    assert_true(output.resize(40))
+    assert_true(pending.resize(24))
+    output.absorb(pending)
+    assert_equal(output.size, 64)
+    assert_equal(pending.size, 0)
+    assert_equal(budget.used(), 64)
+    assert_true(output.resize(0))
+    assert_equal(budget.used(), 0)
+    var foreign = Reservation(QueueBudget(64))
+    var rejected = False
+    try:
+        output.absorb(foreign)
+    except:
+        rejected = True
+    assert_true(rejected)
+
+
 comptime TestCase = def() raises thin -> None
 
 def main() raises:
     var cases: List[Tuple[String, TestCase]] = [
+        ("test_queue_reservation_transfer", test_queue_reservation_transfer),
+        ("test_generic_stream_frame_adapter", test_generic_stream_frame_adapter),
+        ("test_direct_send_respects_protocol_state", test_direct_send_respects_protocol_state),
+        ("test_queue_segments_and_pressure_thresholds", test_queue_segments_and_pressure_thresholds),
         ("test_utf8_ascii_blocks_respect_multibyte_boundaries", test_utf8_ascii_blocks_respect_multibyte_boundaries),
         ("test_receive_retains_partial_frame_after_complete_frames", test_receive_retains_partial_frame_after_complete_frames),
         ("test_write_buffers_preserve_borrowed_input", test_write_buffers_preserve_borrowed_input),

@@ -58,13 +58,22 @@ struct HeaderKey(Copyable, Movable):
 
 
 struct StatusCode(Copyable, Movable):
+    comptime SWITCHING_PROTOCOLS = 101
     comptime OK = 200
+    comptime MULTIPLE_CHOICES = 300
     comptime MOVED_PERMANENTLY = 301
     comptime FOUND = 302
     comptime TEMPORARY_REDIRECT = 307
     comptime PERMANENT_REDIRECT = 308
+    comptime BAD_REQUEST = 400
     comptime NOT_FOUND = 404
     comptime INTERNAL_ERROR = 500
+
+
+struct StatusText:
+    comptime SWITCHING_PROTOCOLS = "Switching Protocols"
+    comptime BAD_REQUEST = "Bad Request"
+    comptime NOT_FOUND = "Not Found"
 
 
 @fieldwise_init

@@ -1,6 +1,5 @@
 from std.collections import Span
 from std.sys import argv
-from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.sync.server import Router, Server, WSConnection
 from std.logger import Logger, Level
 
@@ -14,7 +13,7 @@ def on_message(mut connection: WSConnection, message: Span[Byte, _]) raises:
         connection.send_text(text)
     else:
         logger.debug("Echoing binary bytes: ", len(message))
-        connection.send_binary(Bytes(message))
+        connection.send_binary(message)
 
 
 def uppercase(mut connection: WSConnection, message: Span[Byte, _]) raises:

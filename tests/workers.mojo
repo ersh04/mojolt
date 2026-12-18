@@ -232,7 +232,7 @@ def test_stale_tokens_and_payload_limits() raises:
 
 
 def echo_lifetime(mut connection: WSConnection, data: Span[Byte, _]) raises:
-    connection.send_binary(Bytes(data))
+    connection.send_binary(data)
 
 
 def abandoned_handle() raises -> ServerHandle:

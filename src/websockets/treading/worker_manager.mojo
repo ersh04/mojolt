@@ -1,5 +1,6 @@
 """Start, supervise, stop, and join independently owned Mojo reactors."""
 from mojolt.websockets.treading.budget import QueueBudget
+from mojolt.websockets.server_constants import ServerDefaults
 from std.ffi import external_call
 from std.memory import ArcPointer, OwnedPointer, Pointer
 from std.runtime import initialize_runtime
@@ -9,7 +10,7 @@ from mojolt.websockets.treading.thread import (
     ThreadContext,
     ThreadFunction,
 )
-from mojolt.websockets.treading.task_queue import GroupControl, ServerHandle
+from mojolt.websockets.treading.task_queue import GroupControl, ServerHandle, WorkerStatus
 
 
 trait WorkerReactor(Deinitable, Movable):
@@ -111,7 +112,7 @@ struct WorkerManager(Movable):
         workers: Int,
         capacity: Int,
         max_payload_bytes: Int,
-        startup_timeout_ms: Int = 10000,
+        startup_timeout_ms: Int = ServerDefaults.STARTUP_TIMEOUT_MS,
         budget: QueueBudget = QueueBudget(),
     ) raises:
         if (
@@ -184,11 +185,11 @@ struct WorkerManager(Movable):
             var ready = True
             for i in range(len(self.records)):
                 var state = self.group.ptr()[].worker_handle(i).snapshot()
-                if state[0] == 3:
+                if state[0] == WorkerStatus.FAILED:
                     raise Error("Worker initialization failed: ", state[2])
-                if state[0] == 2:
+                if state[0] == WorkerStatus.FINISHED:
                     raise Error("Worker stopped during initialization")
-                ready = ready and state[0] == 1
+                ready = ready and state[0] == WorkerStatus.READY
             if ready:
                 return
             var remaining = deadline - now_ms()
@@ -204,8 +205,8 @@ struct WorkerManager(Movable):
             var failure = String()
             for i in range(len(self.records)):
                 var state = self.group.ptr()[].worker_handle(i).snapshot()
-                finished = finished and state[0] >= 2
-                if state[0] == 3:
+                finished = finished and state[0] >= WorkerStatus.FINISHED
+                if state[0] == WorkerStatus.FAILED:
                     failure = state[2]
             if failure:
                 self.group.ptr()[].request_stop()
@@ -238,7 +239,7 @@ struct WorkerManager(Movable):
         self.records.clear()
         for i in range(len(self.group.ptr()[].workers)):
             var control = self.group.ptr()[].worker_handle(i)
-            if control.snapshot()[0] < 2:
+            if control.snapshot()[0] < WorkerStatus.FINISHED:
                 control.finish()
         var group = self.group.ptr().unsafe_mut_cast[True]()
         group[].changed.owner.close()

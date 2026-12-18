@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netdb.h>
 #include <poll.h>
 #include <unistd.h>
@@ -122,6 +123,13 @@ int64_t ws_send(int fd, const void *buffer, int64_t size) {
     do { result=send(fd, buffer, (size_t)size, MSG_NOSIGNAL); } while (result < 0 && errno == EINTR);
     return result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : result;
 }
+int64_t ws_sendv(int fd, const void *first, int64_t n, const void *second, int64_t m) {
+    struct iovec parts[2] = {{(void *)first, (size_t)n}, {(void *)second, (size_t)m}};
+    struct msghdr message = {.msg_iov = parts, .msg_iovlen = 2};
+    ssize_t result;
+    do { result = sendmsg(fd, &message, MSG_NOSIGNAL); } while (result < 0 && errno == EINTR);
+    return result < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) ? -2 : result;
+}
 int ws_epoll_create(void) { return epoll_create1(EPOLL_CLOEXEC); }
 /* Level-triggered registration: enable writable events only while output is queued.
  * Use a generation-like connection ID, not a potentially recycled descriptor.
@@ -132,7 +140,7 @@ int ws_epoll_watch(int epfd, int operation, int fd, uint64_t id, int writing) {
 }
 /* TLS writes may need read readiness, and TLS reads may need write readiness. */
 int ws_epoll_watch_mask(int epfd, int operation, int fd, uint64_t id, uint32_t mask) {
-    struct epoll_event event = {.events=(mask & (EPOLLIN | EPOLLOUT)) | EPOLLRDHUP, .data.u64=id};
+    struct epoll_event event = {.events=(mask & (EPOLLIN | EPOLLOUT)) | ((mask & EPOLLIN) ? EPOLLRDHUP : 0), .data.u64=id};
     return epoll_ctl(epfd, operation, fd, operation == EPOLL_CTL_DEL ? NULL : &event);
 }
 /* Translate packed epoll_event structures into simple scalar arrays for Mojo.

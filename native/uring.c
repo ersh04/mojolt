@@ -87,7 +87,7 @@ static int arm(struct ring *ring, unsigned index) {
     struct io_uring_sqe request = {0};
     request.opcode = IORING_OP_POLL_ADD;
     request.fd = watch->fd;
-    request.poll_events = (uint16_t)(watch->mask | POLLRDHUP);
+    request.poll_events = (uint16_t)(watch->mask | ((watch->mask & POLLIN) ? POLLRDHUP : 0));
     request.user_data = token;
     if (queue(ring, request)) return -1;
     watch->token = token;

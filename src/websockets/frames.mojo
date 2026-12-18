@@ -17,12 +17,12 @@ from mojolt.websockets.aliases import (
 )
 from mojolt.websockets.utils.bytes import bytes_to_str
 from std.bit import byte_swap
-from std.collections import Dict, Optional
+from std.collections import Dict, Optional, Span
 from std.collections.string import StringSpan
 from std.memory import Pointer, bitcast, unsafe_memcmp
 from std.sys.info import is_big_endian
 
-from mojolt.websockets.streams import Streamable
+from mojolt.websockets.streams import StreamReader, Streamable
 from mojolt.websockets.utils.string import Bytes, ByteWriter
 from mojolt.websockets.utils.bytes import (
     pack,
@@ -106,6 +106,13 @@ comptime OK_CLOSE_CODES = (
     CloseCode.CLOSE_CODE_GOING_AWAY,
     CloseCode.CLOSE_CODE_NO_STATUS_RCVD,
 )
+
+# RFC 6455 control frames use a short header and cannot be fragmented.
+comptime SHORT_HEADER_BYTES = 2
+comptime MAX_CONTROL_PAYLOAD = 125
+comptime CLOSE_CODE_BYTES = 2
+comptime MAX_CLOSE_REASON_BYTES = MAX_CONTROL_PAYLOAD - CLOSE_CODE_BYTES
+comptime MAX_SERVER_CLOSE_BYTES = SHORT_HEADER_BYTES + MAX_CONTROL_PAYLOAD
 
 comptime MAX_FRAME_OVERHEAD = 14  # FIN bit and opcode (1 byte) + length (1 or 3 or 9 bytes) + mask (4 bytes)
 
@@ -206,7 +213,7 @@ def get_close_code_explanation(code: UInt16) raises -> String:
     return explanation
 
 
-def _mask_in_place(data: Pointer[mut=True, Byte, _], length: Int, mask: Bytes) raises:
+def _mask_in_place(data: Pointer[mut=True, Byte, _], length: Int, mask: Span[Byte, _]) raises:
     # Validate the key before reading it or modifying the input buffer.
     if len(mask) != 4:
         raise Error("A WebSocket mask must contain four bytes")
@@ -232,7 +239,7 @@ def _mask_in_place(data: Pointer[mut=True, Byte, _], length: Int, mask: Bytes) r
 def apply_mask(data: Bytes, mask: Bytes) raises -> Bytes:
     # Preserve the public input; internal frame processing masks its owned buffer in place.
     var result = data.copy()
-    _mask_in_place(result.unsafe_ptr(), len(result), mask)
+    _mask_in_place(result.unsafe_ptr(), len(result), mask[:])
     return result^
 
 
@@ -306,7 +313,7 @@ struct Frame(Copyable, Equatable, Movable, Writable):
         if self.opcode not in DATA_OPCODES and self.opcode not in CTRL_OPCODES:
             raise Error("ProtocolError: invalid opcode")
         if self.opcode in CTRL_OPCODES:
-            if len(self.data) > 125 or not self.fin:
+            if len(self.data) > MAX_CONTROL_PAYLOAD or not self.fin:
                 raise Error("ProtocolError: invalid control frame")
 
     def is_data(self) -> Bool:
@@ -318,20 +325,7 @@ struct Frame(Copyable, Equatable, Movable, Writable):
         self.check(compression)
         var length = len(self.data)
         var output = Bytes(capacity=length + MAX_FRAME_OVERHEAD)
-        var first = self.opcode | (128 if self.fin else 0) | (64 if self.rsv1 else 0)
-        output.append(Byte(first))
-        var second = 128 if mask else 0
-        if length < 126:
-            output.append(Byte(second | length))
-        elif length < 65536:
-            output.append(Byte(second | 126))
-            var encoded = int_as_bytes[DType.uint16, True](UInt16(length))
-            output.extend(encoded[:])
-        else:
-            output.append(Byte(second | 127))
-            var encoded = int_as_bytes[DType.uint64, True](UInt64(length))
-            output.extend(encoded[:])
-
+        Frame.append_header(output, self.opcode, length, self.fin, mask, self.rsv1)
         # Mask the output buffer directly without an intermediate payload copy.
         if mask:
             var key = gen_mask_func()
@@ -340,24 +334,83 @@ struct Frame(Copyable, Equatable, Movable, Writable):
             output.extend(key[:])
             var offset = len(output)
             output.extend(self.data[:])
-            _mask_in_place(output.unsafe_ptr().unsafe_offset(offset), length, key)
+            _mask_in_place(output.unsafe_ptr().unsafe_offset(offset), length, key[:])
         else:
             output.extend(self.data[:])
         return output^
 
     @staticmethod
-    def parse[
-        T: Streamable
-    ](stream_ptr: Pointer[mut=True, T, _], *, mask: Bool, max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, compression: Bool = False, continuation: Int = -1) raises -> Optional[
-        Frame
-    ]:
-        # Save the position so an incomplete TCP packet does not consume part of a frame
-        var start = stream_ptr[].position()
-        var header = stream_ptr[].read_exact(2)
+    def header_size(length: Int) -> Int:
+        return SHORT_HEADER_BYTES if length < 126 else (4 if length < 65536 else 10)
+
+    @staticmethod
+    def append_header(mut output: Bytes, opcode: Int, length: Int, fin: Bool = True,
+                      mask: Bool = False, rsv1: Bool = False):
+        output.append(Byte(opcode | (128 if fin else 0) | (64 if rsv1 else 0)))
+        var second = 128 if mask else 0
+        if length < 126:
+            output.append(Byte(second | length))
+        elif length < 65536:
+            output.append(Byte(second | 126))
+            output.append(Byte(length >> 8))
+            output.append(Byte(length & 255))
+        else:
+            output.append(Byte(second | 127))
+            for shift in range(56, -1, -8):
+                output.append(Byte((length >> shift) & 255))
+
+    @staticmethod
+    def parse(stream_ptr: Pointer[mut=True, StreamReader, _], *, mask: Bool,
+              max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, compression: Bool = False,
+              continuation: Int = -1) raises -> Optional[Frame]:
+        var frame = Frame(OpCode.OP_BINARY, Bytes())
+        if Frame.parse_into(stream_ptr[], frame, mask, max_size, compression, continuation):
+            return frame^
+        return None
+
+    @staticmethod
+    def parse[T: Streamable](stream_ptr: Pointer[mut=True, T, _], *, mask: Bool,
+              max_size: Int = DEFAULT_MAX_REQUEST_BODY_SIZE, compression: Bool = False,
+              continuation: Int = -1) raises -> Optional[Frame]:
+        """Support custom streams that expose only the read_exact interface."""
+        ref stream = stream_ptr[]
+        var start = stream.position()
+        var header = stream.read_exact(2)
         if not header:
             return None
-        var head1 = Int(header.value()[0])
-        var head2 = Int(header.value()[1])
+        var input = header.take()
+        var length = Frame._payload_size(input[:], mask, max_size, compression, continuation)
+        if length < 0:
+            var extended = stream.read_exact(2 if input[1] & 127 == 126 else 8)
+            if not extended:
+                stream.restore(start)
+                return None
+            input.extend(extended.value()[:])
+            length = Frame._payload_size(input[:], mask, max_size, compression, continuation)
+        var key = Bytes()
+        if mask:
+            var optional = stream.read_exact(4)
+            if not optional:
+                stream.restore(start)
+                return None
+            key = optional.take()
+        var payload = stream.read_exact(length)
+        if not payload:
+            stream.restore(start)
+            return None
+        var result = Frame(Int(input[0]) & 15, Bytes(), input[0] & 128 != 0, input[0] & 64 != 0)
+        result.data = payload.take()
+        if mask:
+            _mask_in_place(result.data.unsafe_ptr(), length, key[:])
+        return result^
+
+    @staticmethod
+    def _payload_size(input: Span[Byte, _], mask: Bool, max_size: Int,
+                      compression: Bool, continuation: Int) raises -> Int:
+        """Validate a header and return -1 for an incomplete extended length."""
+        var head1 = Int(input[0])
+        var head2 = Int(input[1])
+        var offset = 2
         # The receiver knows its role: client frames must be masked, server
         # frames must not. Checking this before payload parsing avoids ambiguity.
         if ((head2 & 128) != 0) != mask:
@@ -370,16 +423,14 @@ struct Frame(Copyable, Equatable, Movable, Writable):
         if opcode in DATA_OPCODES and continuation >= 0 and Int(opcode == 0) != continuation:
             raise Error("ProtocolError: invalid fragmentation")
         var length = head2 & 127
-        if opcode in CTRL_OPCODES and (length > 125 or head1 & 128 == 0):
+        if opcode in CTRL_OPCODES and (length > MAX_CONTROL_PAYLOAD or head1 & 128 == 0):
             raise Error("ProtocolError: invalid control frame")
         if length >= 126:
             var width = 2 if length == 126 else 8
-            var extended = stream_ptr[].read_exact(width)
-            if not extended:
-                stream_ptr[].restore(start)
-                return None
+            if len(input) < offset + width:
+                return -1
             var value = UInt64(0)
-            for byte in extended.value():
+            for byte in input[offset:offset + width]:
                 value = (value << 8) | UInt64(byte)
             if value & (UInt64(1) << 63) != 0:
                 raise Error("ProtocolError: payload length exceeds 63 bits")
@@ -391,32 +442,35 @@ struct Frame(Copyable, Equatable, Movable, Writable):
             length = Int(value)
         if opcode in DATA_OPCODES and length > max_size:
             raise Error("PayloadTooBig")
-        var key = Bytes()
+        return length
+
+    @staticmethod
+    def parse_into(mut stream: StreamReader, mut frame: Frame, mask: Bool,
+                   max_size: Int, compression: Bool, continuation: Int) raises -> Bool:
+        """Commit the cursor only after the entire frame is available."""
+        var input = stream.buffer[stream.offset:]
+        if len(input) < 2:
+            return stream.incomplete()
+        var length = Frame._payload_size(input, mask, max_size, compression, continuation)
+        if length < 0:
+            return stream.incomplete()
+        var offset = Frame.header_size(length) + (4 if mask else 0)
+        if len(input) - offset < length:
+            return stream.incomplete()
+        var head1 = Int(input[0])
+        frame.opcode = head1 & 15
+        frame.fin = head1 & 128 != 0
+        frame.rsv1 = head1 & 64 != 0
+        frame.rsv2 = False
+        frame.rsv3 = False
+        if not frame.fin and frame.data.capacity() > max(1024, 2 * length):
+            frame.data = Bytes()
+        frame.data.clear()
+        frame.data.extend(input[offset:offset + length])
         if mask:
-            var optional_key = stream_ptr[].read_exact(4)
-            if not optional_key:
-                stream_ptr[].restore(start)
-                return None
-            key = optional_key.take()
-        var payload = stream_ptr[].read_exact(length)
-        if not payload:
-            stream_ptr[].restore(start)
-            return None
-        var data = payload.take()
-        if mask:
-            _mask_in_place(data.unsafe_ptr(), len(data), key)
-        var frame = Frame(
-            head1 & 15,
-            Bytes(),
-            (head1 & 128) != 0,
-            (head1 & 64) != 0,
-            (head1 & 32) != 0,
-            (head1 & 16) != 0,
-        )
-        # Transfer the decoded payload without changing the public constructor.
-        frame.data = data^
-        frame.check(compression)
-        return frame^
+            _mask_in_place(frame.data.unsafe_ptr(), length, input[offset - 4:offset])
+        stream.offset += offset + length
+        return True
 
 
 @fieldwise_init
@@ -456,5 +510,5 @@ struct Close(Copyable, Movable, Writable):
         var code = Int(self.code)
         if code not in EXTERNAL_CLOSE_CODES and not (3000 <= code < 5000):
             raise Error("ProtocolError: invalid status code")
-        if self.reason.byte_length() > 123:
+        if self.reason.byte_length() > MAX_CLOSE_REASON_BYTES:
             raise Error("ProtocolError: close reason is too long")

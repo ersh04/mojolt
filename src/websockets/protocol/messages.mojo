@@ -3,7 +3,7 @@ from std.collections import Optional
 from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.frames import Frame, OpCode
 from mojolt.websockets.protocol import Protocol
-from mojolt.websockets.protocol.base import compact_input, parse_buffer
+from mojolt.websockets.protocol.base import compact_input, parse_into
 
 
 struct MessageStream(Copyable, Movable):
@@ -25,22 +25,26 @@ struct MessageStream(Copyable, Movable):
             protocol.get_reader_ptr()[].feed_data(data)
 
     def pull[T: Protocol](mut self, mut protocol: T) raises -> Optional[Frame]:
+        var frame = Frame(OpCode.OP_BINARY, Bytes())
+        if self.pull_into(protocol, frame):
+            return frame^
+        return None
+
+    def pull_into[T: Protocol](mut self, mut protocol: T, mut frame: Frame) raises -> Bool:
         while True:
-            var incoming = parse_buffer(protocol, emit=False)
-            if not incoming:
+            if not parse_into(protocol, frame):
                 compact_input(protocol)
                 if protocol.get_discard_sent():
                     self.partial = Bytes()
-                return None
-            var frame = incoming.take()
+                return False
             if not frame.is_data():
                 if frame.opcode == OpCode.OP_CLOSE:
                     self.partial = Bytes()
-                return frame^
+                return True
             if frame.opcode != OpCode.OP_CONT:
                 self.opcode = frame.opcode
                 if frame.fin:
-                    return frame^
+                    return True
                 swap(self.partial, frame.data)
             else:
                 self.partial.extend(frame.data[:])
@@ -48,4 +52,4 @@ struct MessageStream(Copyable, Movable):
                     frame.opcode = self.opcode
                     frame.data = self.partial^
                     self.partial = Bytes()
-                    return frame^
+                    return True
