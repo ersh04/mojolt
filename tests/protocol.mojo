@@ -1,5 +1,5 @@
 """Regression cases for protocol state independent of network scheduling."""
-from std.collections import Optional
+from std.collections import Optional, Span
 from std.memory import Pointer
 from std.sys import argv
 from std.testing import assert_equal, assert_true, assert_false
@@ -13,7 +13,7 @@ from mojolt.websockets.treading.budget import QueueBudget, Reservation
 from mojolt.websockets.protocol.client import ClientProtocol
 from mojolt.websockets.protocol.server import ServerProtocol
 from mojolt.websockets.streams import StreamReader
-from mojolt.websockets.sync.server import WSConnection
+from mojolt.websockets.sync.server import WSConnection, Router
 from mojolt.websockets.transport import Transport
 from mojolt.websockets.utils.bytes import str_to_bytes, bytes_to_str, b64decode
 from mojolt.websockets.utils.uri import URI
@@ -525,6 +525,24 @@ def test_queue_reservation_transfer() raises:
 
 comptime TestCase = def() raises thin -> None
 
+def borrowed_route_handler(mut connection: WSConnection, data: Span[Byte, _]) raises:
+    connection.messages.opcode = OpCode.OP_BINARY
+
+
+def owned_route_handler(mut connection: WSConnection, data: Bytes) raises:
+    connection.messages.opcode = OpCode.OP_TEXT
+
+
+def test_route_adapter_tracks_public_handler_replacement() raises:
+    var router = Router()
+    router.add[borrowed_route_handler]("/echo")
+    assert_true(Bool(router.handlers[0]._borrowed()))
+    var copied = router.copy()
+    router.handlers[0].handler = owned_route_handler
+    assert_false(Bool(router.handlers[0]._borrowed()))
+    assert_true(Bool(copied.handlers[0]._borrowed()))
+
+
 def main() raises:
     var cases: List[Tuple[String, TestCase]] = [
         ("test_queue_reservation_transfer", test_queue_reservation_transfer),
@@ -562,6 +580,7 @@ def main() raises:
         ("test_outgoing_message_limit", test_outgoing_message_limit),
         ("test_integer_pack_rejects_overflow", test_integer_pack_rejects_overflow),
         ("test_percent_encoded_credentials", test_percent_encoded_credentials),
+        ("test_route_adapter_tracks_public_handler_replacement", test_route_adapter_tracks_public_handler_replacement),
         ("test_nonminimal_length_precedes_size_policy", test_nonminimal_length_precedes_size_policy),
         ("test_http_chunk_terminator_inside_payload", test_http_chunk_terminator_inside_payload),
         ("test_http_chunk_rejects_invalid_size_and_delimiter", test_http_chunk_rejects_invalid_size_and_delimiter),

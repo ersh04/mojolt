@@ -494,6 +494,18 @@ struct ServerProtocol(Copyable, Movable, Protocol):
         if self.incoming_text:
             self.incoming_utf8.feed(frame.data, frame.fin)
 
+    def _validate_incoming_payload(mut self, opcode: Int, data: Span[Byte, _], fin: Bool) raises:
+        # Validate borrowed payloads before dispatching application callbacks.
+        if (opcode == OpCode.OP_CONT) != Bool(self.curr_size):
+            raise Error("ProtocolError: invalid incoming fragmentation")
+        if len(data) > self.remaining_size():
+            raise Error("PayloadTooBig")
+        if opcode == OpCode.OP_TEXT or opcode == OpCode.OP_BINARY:
+            self.incoming_text = opcode == OpCode.OP_TEXT
+            self.incoming_utf8 = UTF8Validator()
+        if self.incoming_text:
+            self.incoming_utf8.feed_span(data, fin)
+
     def validate_outgoing(mut self, frame: Frame) raises:
         if not frame.is_data():
             return

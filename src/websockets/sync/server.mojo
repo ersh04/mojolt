@@ -339,6 +339,7 @@ comptime ConnHandler = def(mut conn: WSConnection, data: Span[Byte, _]) raises t
 
 
 comptime MessageHandler = def(mut conn: WSConnection, data: Bytes) raises thin -> None
+comptime _BorrowedHandler = def(mut conn: WSConnection, buffer: Bytes, start: Int, length: Int) raises thin -> None
 comptime OpenHandler = def(mut conn: WSConnection) raises thin -> None
 comptime CloseHandler = def(mut conn: WSConnection, code: Int, reason: String) raises thin -> None
 comptime RequestHandler = def(request: HTTPRequest) raises thin -> Optional[HTTPResponse]
@@ -348,11 +349,14 @@ def _dispatch[handler: ConnHandler](mut conn: WSConnection, data: Bytes) raises:
     handler(conn, data[:])
 
 
+def _dispatch_borrowed[handler: ConnHandler](mut conn: WSConnection, buffer: Bytes, start: Int, length: Int) raises:
+    handler(conn, buffer[start:start + length])
+
+
 def _missing(mut conn: WSConnection, data: Span[Byte, _]) raises:
     raise Error("No WebSocket route configured")
 
 
-@fieldwise_init
 struct Route(Copyable, Movable):
     var handler: MessageHandler
     var on_open: Optional[OpenHandler]
@@ -360,6 +364,29 @@ struct Route(Copyable, Movable):
     var check_request: Optional[RequestHandler]
     var subprotocols: List[String]
     var compression: Bool
+    var _borrowed_handler: Optional[_BorrowedHandler]
+    var _borrowed_source: MessageHandler
+
+    def _borrowed(self) -> Optional[_BorrowedHandler]:
+        # Thin callbacks occupy one pointer word. Replacing the public handler
+        # must disable the cached adapter and preserve owned-handler semantics.
+        if (Pointer(to=self.handler).unsafe_bitcast[Int]()[]
+            != Pointer(to=self._borrowed_source).unsafe_bitcast[Int]()[]):
+            return None
+        return self._borrowed_handler
+
+    def __init__(out self, handler: MessageHandler, on_open: Optional[OpenHandler],
+        on_close: Optional[CloseHandler], check_request: Optional[RequestHandler],
+        var subprotocols: List[String], compression: Bool, *,
+        borrowed_handler: Optional[_BorrowedHandler] = None):
+        self.handler = handler
+        self.on_open = on_open
+        self.on_close = on_close
+        self.check_request = check_request
+        self.subprotocols = subprotocols^
+        self.compression = compression
+        self._borrowed_handler = borrowed_handler
+        self._borrowed_source = handler
 
 
 struct Router(Copyable, Movable):
@@ -380,7 +407,7 @@ struct Router(Copyable, Movable):
             raise Error("Invalid or duplicate route: ", path)
         _ = Negotiation(subprotocols).offer()
         self.routes[path] = len(self.handlers)
-        self.handlers.append(Route(_dispatch[handler], on_open, on_close, check_request, subprotocols.copy(), compression))
+        self.handlers.append(Route(_dispatch[handler], on_open, on_close, check_request, subprotocols.copy(), compression, borrowed_handler=_dispatch_borrowed[handler]))
 
     def resolve(self, path: String) raises -> Int:
         if path in self.routes:
@@ -502,7 +529,7 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
             routes = router.value().copy()
         else:
             routes.fallback = len(routes.handlers)
-            routes.handlers.append(Route(_dispatch[Self.handler], None, None, None, List[String](), ServerDefaults.COMPRESSION))
+            routes.handlers.append(Route(_dispatch[Self.handler], None, None, None, List[String](), ServerDefaults.COMPRESSION, borrowed_handler=_dispatch_borrowed[Self.handler]))
         self.router = routes^
         self.budget = QueueBudget(max_queue_bytes)
         self._deadlines = Deadlines()
@@ -944,6 +971,52 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
                 callback.value()(client)
 
     @staticmethod
+    @no_inline
+    def _dispatch_short_binary(router: Router, mut client: WSConnection, mut scratch: _Scratch, count: Int) raises -> Int:
+        # Borrow only worker storage, which callbacks cannot mutate through client.
+        if (count < ReactorLimits.BORROW_MIN_READ_BYTES
+            or client.protocol.get_state() != OPEN or client.protocol.reader.buffer
+            or client.protocol.get_curr_size() or client.protocol.compression_active()
+            or client.conn.has_tls() or client._route == NO_ROUTE):
+            return 0
+        var direct = router.handlers[client._route]._borrowed()
+        if not direct:
+            return 0
+        var consumed = 0
+        while count - consumed >= ReactorLimits.SHORT_MASKED_HEADER_BYTES:
+            if (client.protocol.get_state() != OPEN or client.conn.is_closed()
+                or client.protocol.get_curr_size() or client.protocol.get_discard_sent()):
+                break
+            client._check_pressure()
+            if client._paused:
+                break
+            var wire_size: Int
+            try:
+                wire_size = Frame._decode_short_binary(
+                    scratch.read_buffer, consumed, count, client.protocol.remaining_size(),
+                )
+            except:
+                # The general parser produces the protocol-specific Close.
+                break
+            if wire_size == 0:
+                break
+            var start = consumed + ReactorLimits.SHORT_MASKED_HEADER_BYTES
+            var end = consumed + wire_size
+            var length = end - start
+            var payload = scratch.read_buffer[start:end]
+            client.protocol._validate_incoming_payload(OpCode.OP_BINARY, payload, True)
+            client.messages.opcode = OpCode.OP_BINARY
+            consumed = end
+            try:
+                direct.value()(client, scratch.read_buffer, start, length)
+            except error:
+                logger.debug("Handler failed: ", error)
+                if client.protocol.get_state() == OPEN:
+                    fail(client.protocol, CloseCode.CLOSE_CODE_INTERNAL_ERROR, "Handler failed")
+                break
+        return consumed
+
+    @staticmethod
     def _read(router: Router, mut client: WSConnection, mut scratch: _Scratch) raises:
         for _ in range(ReactorLimits.READ_BATCH):
             if client.conn.write_wait() == PollEvent.WRITE or client.close_after_write:
@@ -966,9 +1039,13 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
                 short_read = count < len(scratch.read_buffer) and not client.conn.has_tls()
                 client.last_activity = now_ms()
                 if not client.protocol.get_discard_sent():
-                    if not client.protocol.reader.buffer:
-                        swap(client.protocol.reader.buffer, scratch.input)
-                    client.protocol.reader.feed_span(scratch.read_buffer[:count])
+                    var consumed = 0
+                    if count >= ReactorLimits.BORROW_MIN_READ_BYTES:
+                        consumed = Self._dispatch_short_binary(router, client, scratch, count)
+                    if consumed < count and not client.protocol.get_discard_sent():
+                        if not client.protocol.reader.buffer:
+                            swap(client.protocol.reader.buffer, scratch.input)
+                        client.protocol.reader.feed_span(scratch.read_buffer[consumed:count])
             if client.protocol.get_state() == CONNECTING:
                 try:
                     Self._upgrade(router, client)

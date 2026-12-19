@@ -187,6 +187,33 @@ class ServerIntegration(unittest.TestCase):
         self.assertEqual(peer.buffer, b"")
         self.assertEqual(peer.sock.recv(1), b"")
 
+    def test_short_binary_frames_switch_between_borrowed_and_owned_storage(self):
+        peer = self.ws()
+        short = [b"batch" * 13] * 8 + [b"", b"a", bytes(range(125))]
+        wire = b"".join(frame(message) for message in short)
+        wire += frame(b"text", 1) + frame(b"ping", 9)
+        wire += frame(b"fragment", 2, fin=False) + frame(b"end", 0)
+        wire += frame(b"z" * 126) + frame(b"last") + frame(b"", 8)
+        peer.sock.sendall(wire)
+        expected = [(2, message) for message in short]
+        expected += [(1, b"text"), (10, b"ping"), (2, b"fragmentend"),
+                     (2, b"z" * 126), (2, b"last"), (8, b"")]
+        for item in expected:
+            self.assertEqual(peer.recv_frame(), item)
+
+
+    def test_short_binary_prefix_before_partial_payload(self):
+        peer = self.ws()
+        split = frame(bytes(range(125)))
+        prefix = [b"batch" * 13] * 8
+        peer.sock.sendall(b"".join(frame(message) for message in prefix) + split[:-1])
+        for message in prefix:
+            self.assertEqual(peer.recv_frame(), (2, message))
+        peer.sock.sendall(split[-1:] + frame(b"last") + frame(b"", 8))
+        self.assertEqual(peer.recv_frame(), (2, bytes(range(125))))
+        self.assertEqual(peer.recv_frame(), (2, b"last"))
+        self.assertEqual(peer.recv_frame(), (8, b""))
+
     def test_valid_message_before_protocol_failure(self):
         peer = self.ws(tail=frame(b"ok") + frame(b"bad", masked=False))
         self.assertEqual(peer.recv_frame(), (2, b"ok"))
@@ -467,6 +494,13 @@ class RoutingIntegration(unittest.TestCase):
         self.assertEqual(peer.recv_frame(), (10, b"p" * 125))
         self.assertEqual(peer.recv_frame(), (1, "€".encode()))
         self.assertEqual(peer.recv_frame(), (8, b""))
+
+    def test_replaced_route_handler_receives_owned_payload(self):
+        peer, headers = self.connect(b"/replaced")
+        self.assertIn(b"101 switching", headers)
+        peer.sock.sendall(b"".join(frame(b"input" * 13) for _ in range(8)))
+        for _ in range(8):
+            self.assertEqual(peer.recv_frame(), (2, b"owned"))
 
     def test_request_validation_and_lifecycle(self):
         for path, code in [(b"/unknown", 404), (b"/guard", 403), (b"/Upper", 404)]:

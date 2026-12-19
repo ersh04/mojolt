@@ -236,6 +236,27 @@ def _mask_in_place(data: Pointer[mut=True, Byte, _], length: Int, mask: Span[Byt
         index += 1
 
 
+def _mask_with_key(data: Pointer[mut=True, Byte, _], length: Int, mask: SIMD[DType.uint8, 4]):
+    # A copied key allows disjoint header and payload slices of one buffer.
+    var index = 0
+    if length >= 16:
+        var key = SIMD[DType.uint8, 16](
+            mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3],
+            mask[0], mask[1], mask[2], mask[3],
+        )
+        # Unaligned access is supported; the final block stays within the buffer.
+        while index <= length - 16:
+            var block = data.unsafe_offset(index)
+            block.unsafe_store(block.unsafe_load[width=16]() ^ key)
+            index += 16
+    while index < length:
+        ref tail = data.unsafe_offset(index)[]
+        tail ^= mask[index & 3]
+        index += 1
+
+
 def apply_mask(data: Bytes, mask: Bytes) raises -> Bytes:
     # Preserve the public input; internal frame processing masks its owned buffer in place.
     var result = data.copy()
@@ -471,6 +492,22 @@ struct Frame(Copyable, Equatable, Movable, Writable):
             _mask_in_place(frame.data.unsafe_ptr(), length, input[offset - 4:offset])
         stream.offset += offset + length
         return True
+
+    @staticmethod
+    def _decode_short_binary(mut buffer: Bytes, start: Int, end: Int, max_size: Int) raises -> Int:
+        """Decode one complete short binary frame, returning zero for the general parser."""
+        var input = buffer[start:end]
+        if len(input) < 6 or input[0] != (128 | OpCode.OP_BINARY):
+            return 0
+        var second = Int(input[1])
+        if second < 128 or second & 127 >= 126:
+            return 0
+        var length = Frame._payload_size(input, True, max_size, False, 0)
+        if len(input) < 6 + length:
+            return 0
+        var mask = SIMD[DType.uint8, 4](input[2], input[3], input[4], input[5])
+        _mask_with_key(buffer.unsafe_ptr().unsafe_offset(start + 6), length, mask)
+        return 6 + length
 
 
 @fieldwise_init

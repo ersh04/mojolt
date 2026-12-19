@@ -559,6 +559,32 @@ def test_close_counts_reason_in_utf8_bytes() raises:
 comptime UnitTest = def() raises thin -> None
 
 
+def test_borrowed_binary_frame_boundaries() raises:
+    for size in [0, 1, 15, 16, 17, 64, 125]:
+        var payload = Bytes(length=size, fill=42)
+        var wire = Frame(OpCode.OP_BINARY, payload).serialize(mask=True)
+        for split in range(len(wire)):
+            var prefix = Bytes(wire[:split])
+            assert_equal(Frame._decode_short_binary(prefix, 0, len(prefix), 125), 0)
+            assert_equal(prefix, Bytes(wire[:split]))
+        var end = len(wire)
+        var suffix: Bytes = [17, 34]
+        wire.extend(suffix[:])
+        assert_equal(Frame._decode_short_binary(wire, 0, end, 125), end)
+        assert_equal(Bytes(wire[6:end]), payload)
+        assert_equal(Bytes(wire[end:]), suffix)
+
+    var wire = Frame(OpCode.OP_BINARY, Bytes(length=125, fill=42)).serialize(mask=True)
+    var original = wire.copy()
+    var rejected = False
+    try:
+        _ = Frame._decode_short_binary(wire, 0, len(wire), 124)
+    except:
+        rejected = True
+    assert_true(rejected)
+    assert_equal(wire, original)
+
+
 def main() raises:
     var tests: List[Tuple[String, UnitTest]] = [
         ("test_utf8_encodes_exact_bytes", test_utf8_encodes_exact_bytes),
@@ -658,6 +684,7 @@ def main() raises:
             test_frame_parses_independent_wire_bytes,
         ),
         ("test_frame_length_boundaries", test_frame_length_boundaries),
+        ("test_borrowed_binary_frame_boundaries", test_borrowed_binary_frame_boundaries),
         (
             "test_frame_waits_at_every_split_position",
             test_frame_waits_at_every_split_position,

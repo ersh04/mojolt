@@ -39,6 +39,8 @@ struct ReactorLimits:
     comptime ACCEPT_BATCH = 64
     comptime ACCEPT_RETRY_MS = 100
     comptime READ_BATCH = 4
+    comptime SHORT_MASKED_HEADER_BYTES = 6
+    comptime BORROW_MIN_READ_BYTES = 512
     comptime WRITE_BATCH_BYTES = 256 * 1024
     comptime GATHER_THRESHOLD_BYTES = 16 * 1024
     comptime OUTPUT_GROWTH_FACTOR = 2

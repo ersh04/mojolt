@@ -18,6 +18,12 @@ def echo(mut conn: WSConnection, data: Span[Byte, _]) raises:
         conn.send_binary(data)
 
 
+def replaced(mut connection: WSConnection, message: Bytes) raises:
+    var reply: Bytes = [111, 119, 110, 101, 100]
+    connection.send_binary(reply)
+
+
+
 def uppercase(mut connection: WSConnection, message: Span[Byte, _]) raises:
     if connection.is_text():
         connection.send_text(String(from_utf8=message).upper())
@@ -46,6 +52,8 @@ def main() raises:
     var router = Router()
     router.add[echo]("/")
     router.add[echo]("/echo")
+    router.add[echo]("/replaced")
+    router.handlers[len(router.handlers) - 1].handler = replaced
     router.add[echo]("/guard", on_open=opened, on_close=closed, check_request=check_request)
     router.add[uppercase]("/upper", subprotocols=["upper.v1"], compression=True)
     var server = Server(host, 0, router=router^, io_backend=io_backend, max_request_body_size=1048576, max_connections=64, max_pending_bytes=2097152, handshake_timeout_ms=500, idle_timeout_ms=3000, close_timeout_ms=300)

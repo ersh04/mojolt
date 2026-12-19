@@ -520,6 +520,14 @@ reactor checks the new deadline when the old entry comes due. A local ready
 list schedules buffered frames and TLS plaintext without another socket
 event. The io_uring backend rearms only changed or completed watches.
 
+For plain TCP connections without negotiated compression, complete binary
+frames with payloads up to 125 bytes can be dispatched from the worker's receive buffer
+when a read contains at least 512 bytes.
+The worker owns that storage throughout the callback. This avoids copying the
+payload through the stream reader and frame buffer. Header and size checks
+use the same decoder as the general parser. Fragmentation, partial frames, control frames,
+text, TLS and compression continue through the ordered message stream.
+
 Each worker reuses a 64 KiB receive buffer and frame storage across connections.
 When a large plain TCP queue grows, the reactor can send its two segments
 together with `sendmsg`. Short writes advance only the accepted prefix.
