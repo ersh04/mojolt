@@ -1,7 +1,7 @@
 """Validate Mojo allocation and error boundaries on native POSIX threads."""
 from std.collections import Dict
 from std.ffi import external_call
-from std.memory import OptionalPointer, Pointer
+from std.memory import Pointer
 from std.runtime import initialize_runtime
 from std.testing import assert_equal
 from mojolt.websockets.treading.thread import ThreadContext, ThreadFunction

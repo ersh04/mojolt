@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   package:
-    name: Conda package / Linux x86_64 / Mojo 1.2.0
+    name: Conda package / Linux x86_64 / Mojo 1.3.0
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -50,7 +50,7 @@ jobs:
       - name: Build and test the Conda package
         run: pixi run --locked -e package build-conda 2>&1 | tee "$RUNNER_TEMP/conda-build.log"
 
-      - name: Run source regression suite with Mojo 1.2.0
+      - name: Run source regression suite with Mojo 1.3.0
         run: pixi run --locked test 2>&1 | tee "$RUNNER_TEMP/pixi-tests.log"
 
       - name: Install and test from the local channel in an external workspace

@@ -19,7 +19,7 @@ from std.ffi import (
     c_double,
     external_call,
 )
-from std.memory import OptionalPointer, Pointer
+from std.memory import Pointer
 from std.sys import CompilationTarget, size_of
 from mojolt.websockets.aliases import CPointer
 
@@ -242,9 +242,9 @@ struct addrinfo(Copyable, Movable):
     var ai_socktype: c_int
     var ai_protocol: c_int
     var ai_addrlen: socklen_t
-    var ai_addr: OptionalPointer[sockaddr, MutUntrackedOrigin]
-    var ai_canonname: OptionalPointer[c_char, MutUntrackedOrigin]
-    var ai_next: OptionalPointer[c_void, MutUntrackedOrigin]
+    var ai_addr: Optional[Pointer[sockaddr, MutUntrackedOrigin]]
+    var ai_canonname: Optional[Pointer[c_char, MutUntrackedOrigin]]
+    var ai_next: Optional[Pointer[c_void, MutUntrackedOrigin]]
 
     def __init__(out self):
         self.ai_flags = 0
@@ -294,7 +294,7 @@ def _inet_ntop(
     size: socklen_t,
 ) raises -> CPointer[c_char]:
     var result = external_call[
-        "inet_ntop", OptionalPointer[c_char, MutUntrackedOrigin]
+        "inet_ntop", Optional[Pointer[c_char, MutUntrackedOrigin]]
     ](af, src, dst, size)
     _check_error["inet_ntop"](not result)
     return result.value()
@@ -309,7 +309,7 @@ def inet_ntop[
         raise Error("IPv4 wrapper requires AF_INET; use _inet_ntop for IPv6")
     var buffer = List[c_char](length=address_length, fill=0)
     var result = external_call[
-        "inet_ntop", OptionalPointer[c_char, origin_of(buffer)]
+        "inet_ntop", Optional[Pointer[c_char, origin_of(buffer)]]
     ](
         c_int(address_family),
         Pointer(to=ip_address),
@@ -330,7 +330,7 @@ def inet_pton[address_family: Int](var src: String) raises -> c_uint:
     """Parse an IPv4 address, rejecting embedded null bytes."""
     comptime if address_family != AF_INET:
         raise Error("IPv4 wrapper requires AF_INET; use _inet_pton for IPv6")
-    if src.find("\x00") != -1:
+    if "\x00" in src:
         raise Error("IPv4 address contains a null byte")
     var address = c_uint(0)
     var result = external_call["inet_pton", c_int](

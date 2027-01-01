@@ -5,7 +5,7 @@ from std.logger import Logger, Level
 
 
 def on_message(mut connection: WSConnection, message: Span[Byte, _]) raises:
-    var logger = Logger[Level.DEBUG]()
+    var logger = Logger[Level.debug]()
     # WebSocket preserves the message type; a text echo must also be text.
     if connection.is_text():
         var text = String(from_utf8=message)
