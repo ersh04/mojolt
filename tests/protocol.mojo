@@ -6,6 +6,7 @@ from std.testing import assert_equal, assert_true, assert_false
 from mojolt.websockets.aliases import Bytes
 from mojolt.websockets.frames import Frame, Close, OpCode
 from mojolt.websockets.http import HTTPRequest, Headers, Header, HTTPResponse, has_token, encode
+from mojolt.websockets.net import join_host_port, parse_address, split_host_port
 from mojolt.websockets.protocol import OPEN, CLOSING, CLOSED, CONNECTING
 from mojolt.websockets.protocol.base import receive_data, receive_eof, send_text, send_binary, send_continuation, send_close
 from mojolt.websockets.protocol.messages import MessageStream
@@ -195,6 +196,28 @@ def test_uri_rejects_invalid_authority() raises:
         except:
             failed = True
         assert_true(failed)
+
+
+def test_host_port_with_and_without_brackets() raises:
+    for host in ["example.com", "::1"]:
+        var address = join_host_port(host, "8080")
+        assert_equal(address, "[::1]:8080" if host == "::1" else "example.com:8080")
+        var parts = split_host_port(address)
+        assert_equal(parts.host, host)
+        assert_equal(parts.port, "8080")
+        var parsed = parse_address(address)
+        assert_equal(parsed[0], host)
+        assert_equal(parsed[1], UInt16(8080))
+
+
+def test_http_body_views() raises:
+    var uri = URI.parse("ws://localhost/")
+    for text in ["", "café"]:
+        var body = str_to_bytes(text)
+        var request = HTTPRequest(uri, body=body)
+        var response = HTTPResponse(200, "OK", Headers(), body[:])
+        assert_equal(String(request.get_body()), text)
+        assert_equal(String(response.get_body()), text)
 
 
 def test_http_header_injection_rejected() raises:
@@ -573,6 +596,8 @@ def main() raises:
         ("test_base64_rejects_excess_padding", test_base64_rejects_excess_padding),
         ("test_uri_query_and_ipv6", test_uri_query_and_ipv6),
         ("test_uri_rejects_invalid_authority", test_uri_rejects_invalid_authority),
+        ("test_host_port_with_and_without_brackets", test_host_port_with_and_without_brackets),
+        ("test_http_body_views", test_http_body_views),
         ("test_http_header_injection_rejected", test_http_header_injection_rejected),
         ("test_invalid_response_negotiation", test_invalid_response_negotiation),
         ("test_utf8_rejects_overlong_surrogate_and_out_of_range", test_utf8_rejects_overlong_surrogate_and_out_of_range),

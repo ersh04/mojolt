@@ -259,7 +259,8 @@ struct Headers(Copyable, Equatable, Movable, Writable):
             if k in self._inner:
                 if k not in ("connection", "upgrade") and (response or k not in ("sec-websocket-protocol", "sec-websocket-extensions")):
                     raise Error("InvalidHeader: duplicate " + k)
-                v = self._inner[k] + ", " + v
+                var combined = self._inner[k] + ", " + v
+                v = combined^
             self._inner[k] = v
         if r.available():
             _ = r.read_line()
@@ -320,7 +321,7 @@ struct HTTPRequest(Copyable, Movable, Writable):
     def __ne__(self, other: Self) raises -> Bool:
         return not (self == other)
 
-    def get_body(self) -> StringSpan[origin_of(self.body_raw)]:
+    def get_body(self) -> type_of(StringSpan(unsafe_from_utf8=Span(self.body_raw))):
         return StringSpan(unsafe_from_utf8=Span(self.body_raw))
 
     def set_connection_close(mut self):
@@ -477,7 +478,7 @@ struct HTTPResponse(Copyable, Movable, Writable):
     def __str__(self) -> String:
         return String(self)
 
-    def get_body(self) -> StringSpan[origin_of(self.body_raw)]:
+    def get_body(self) -> type_of(StringSpan(unsafe_from_utf8=Span(self.body_raw))):
         return StringSpan(unsafe_from_utf8=Span(self.body_raw))
 
     @inline(.always)
@@ -712,7 +713,7 @@ def parse_chunked_body(data: Span[Byte, _], max_size: Int = DEFAULT_MAX_REQUEST_
             if end == position:
                 return result^
             var line = String(from_utf8=data[position:end])
-            var colon = line.find(":")
+            var colon = line.find(":").or_else(-1)
             if colon <= 0:
                 raise Error("Invalid chunk trailer")
             var headers = Headers(Header(String(line[byte=:colon]), String(line[byte=colon+1:])))

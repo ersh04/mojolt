@@ -298,8 +298,7 @@ struct SmallTime(Copyable, Movable, Writable):
             writer: The writer to write the contents to.
         """
 
-        @__parameter
-        def write_optional(opt: Optional[String]):
+        def write_optional(opt: Optional[String]) {mut writer}:
             if opt:
                 writer.write(repr(opt.value()))
             else:

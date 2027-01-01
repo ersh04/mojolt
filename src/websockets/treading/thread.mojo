@@ -6,10 +6,10 @@ Destruction joins an owned thread; it never silently detaches a server worker.
 Destroying a thread object from its own entry point is a fatal lifecycle error.
 """
 from std.ffi import external_call
-from std.memory import OptionalPointer, Pointer
+from std.memory import Pointer
 from std.runtime import initialize_runtime
 
-comptime ThreadContext = OptionalPointer[UInt8, MutUntrackedOrigin]
+comptime ThreadContext = Optional[Pointer[UInt8, MutUntrackedOrigin]]
 comptime ThreadFunction = def(ThreadContext) thin abi("C") -> ThreadContext
 
 
@@ -76,7 +76,7 @@ def set_current_thread_affinity(cpus: List[Int]) raises:
 
 def set_current_thread_name(var name: String) raises:
     """Set a Linux thread name containing at most 15 UTF-8 bytes and no NUL."""
-    if name.byte_length() > 15 or name.find("\x00") != -1:
+    if name.byte_length() > 15 or "\x00" in name:
         raise Error("Thread name must contain at most 15 bytes and no NUL")
     check_status["thread name"](
         external_call["mojolt_thread_set_current_name", Int32](

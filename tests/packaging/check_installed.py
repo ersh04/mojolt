@@ -47,7 +47,7 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertEqual(record["version"], os.environ["MOJOLT_EXPECTED_VERSION"])
         self.assertEqual(record["build"], os.environ["MOJOLT_EXPECTED_BUILD"])
         self.assertEqual(record["sha256"], os.environ["MOJOLT_EXPECTED_SHA256"])
-        self.assertIn("mojo-compiler ==1.2.0", record["depends"])
+        self.assertIn("mojo-compiler ==1.3.0", record["depends"])
         self.assertIn("__glibc >=2.34", record["depends"])
         for name in ("lib/mojo/mojolt.mojoc", "lib/mojolt/transport.o",
                      "lib/libmojolt_native.a", "include/mojolt/threading.h",
@@ -58,7 +58,7 @@ class InstalledPackageTests(unittest.TestCase):
         self.assertFalse((WORKSPACE / "src").exists())
         self.assertFalse((BUILD / "source").exists())
         version = subprocess.check_output([str(MOJO), "--version"], text=True)
-        self.assertTrue(version.startswith("Mojo 1.2.0 "), version)
+        self.assertTrue(version.startswith("Mojo 1.3.0 "), version)
 
     def test_import_without_source_search_path(self):
         target = BUILD / "imports"

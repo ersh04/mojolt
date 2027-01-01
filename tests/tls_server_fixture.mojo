@@ -49,7 +49,7 @@ def main() raises:
         shutdown_timeout_ms=1000,
     )
     server.bind()
-    var handle = server.handle()
+    _ = server.handle()
     print("READY ", server.port, flush=True)
     server.serve_forever()
     print("STOPPED", flush=True)

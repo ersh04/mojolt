@@ -48,7 +48,6 @@ jobs:
           ldd --version
 
       - name: Install locked dependencies
-        # Keep the existing Mojo 1.2.0 dependency and reject lockfile drift.
         run: uv sync --locked
 
       - name: Report toolchain versions

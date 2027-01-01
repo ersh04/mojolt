@@ -1,9 +1,8 @@
 """TLS settings and exclusive ownership of opaque OpenSSL contexts."""
 from std.ffi import external_call
-from std.memory import OptionalPointer
 from mojolt.websockets.aliases import Bytes
 
-comptime TLSHandle = OptionalPointer[UInt8, MutUntrackedOrigin]
+comptime TLSHandle = Optional[Pointer[UInt8, MutUntrackedOrigin]]
 
 
 def tls_available() -> Bool:

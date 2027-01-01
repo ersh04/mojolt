@@ -2,9 +2,9 @@
 
 ![Mojolt logo](mojolt_logo.png)
 
-[![CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) [![CodeQL](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml) [![Mojo](https://img.shields.io/badge/Mojo-1.2.0-orange)](https://mojolang.org/) [![Platform](https://img.shields.io/badge/platform-Linux-blue)](https://kernel.org/) [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) [![CodeQL](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml/badge.svg)](https://github.com/ersh04/mojolt/actions/workflows/codeql.yml) [![Mojo](https://img.shields.io/badge/Mojo-1.3.0-orange)](https://mojolang.org/) [![Platform](https://img.shields.io/badge/platform-Linux-blue)](https://kernel.org/) [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Mojolt **1.2.0** is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.2.0 on Linux**.
+Mojolt **1.3.0** is a WebSocket library based on [mojo-websockets](https://github.com/msaelices/mojo-websockets), adapted for **Mojo 1.3.0 on Linux**.
 
 Mojolt provides a blocking client, a callback-based asynchronous client, and a server with path-based WebSocket routing. Both clients and the server use the same transport-independent message stream. The server runs on the calling thread or a group of independent worker threads.
 
@@ -12,7 +12,7 @@ Both the project and the public Mojo package are named `mojolt`. The WebSocket s
 
 ## Build and run
 
-Build with Linux, Mojo 1.2.0, a C compiler with system headers and POSIX threads, zlib development files (`zlib1g-dev` on Ubuntu), Python 3.14 or later, and `uv`. No additional third-party dependencies are required for workers, synchronization, or notifications.
+Build with Linux, Mojo 1.3.0, a C compiler with system headers and POSIX threads, zlib development files (`zlib1g-dev` on Ubuntu), Python 3.14 or later, and `uv`. No additional third-party dependencies are required for workers, synchronization, or notifications.
 
 ```sh
 uv sync --locked
@@ -34,7 +34,7 @@ You can also specify the server's bind address and port:
 ./build/echo ::1 8765
 ```
 
-If you already have Mojo 1.2.0 installed, you can supply its executable directly:
+If you already have Mojo 1.3.0 installed, you can supply its executable directly:
 
 ```sh
 MOJO=/path/to/mojo python3 scripts/test.py
@@ -128,7 +128,7 @@ build configuration.
 
 | Environment variable | CLI option | Purpose |
 | --- | --- | --- |
-| `MOJO` | `--mojo` | Mojo 1.2.0 compiler executable or wrapper command |
+| `MOJO` | `--mojo` | Mojo 1.3.0 compiler executable or wrapper command |
 | `CC` | `--cc` | C compiler executable or wrapper command |
 | `AR` | `--ar` | Static archiver, default `ar` |
 | `CPPFLAGS` | `--cppflags` | Native preprocessor flags |
@@ -152,7 +152,7 @@ uv run python scripts/test.py --no-build --build-dir build/clang --suite integra
 forwarded through Mojo's verified `-Xlinker` option when building applications.
 They are not used for the intermediate `cc -r` operation, which has no entry
 point. Mojo build flags and precompile flags are separate because the two
-commands accept different options in Mojo 1.2.0.
+commands accept different options in Mojo 1.3.0.
 
 ## Pixi development and Conda packaging
 
@@ -161,7 +161,7 @@ The tested packaging tools are **Pixi 0.84.2**, **rattler-build 0.81.0**, and
 build environments. Only **Linux x86-64 (`linux-64`)** is supported by this
 recipe. The platform entry uses the `platform` field, verified with the
 [Pixi 0.84.2 release](https://github.com/prefix-dev/pixi/releases/tag/v0.84.2).
-Mojo 1.2.0 requires an x86-64-v3 CPU, glibc 2.34+, and a C compiler used
+Mojo 1.3.0 requires an x86-64-v3 CPU, glibc 2.34+, and a C compiler used
 as a linker; see the official [system requirements](https://mojolang.org/docs/requirements/).
 No GPU is required.
 
@@ -184,7 +184,7 @@ pixi install --locked -e package
 pixi run --locked -e package build-conda
 ```
 
-The output is `output/linux-64/mojolt-1.2.0-<build>.conda`, with channel indexes
+The output is `output/linux-64/mojolt-1.3.0-<build>.conda`, with channel indexes
 in `output/linux-64` and `output/noarch`. The `build-conda` task uses
 `rattler-build publish` with a fixed local destination (`output`) and a relative
 build-number increment (`+1`). Repeated builds receive new artifact names and
@@ -206,7 +206,7 @@ installed layout is:
 
 The `.mojoc` location follows the official [Mojo packaging guide](https://mojolang.org/docs/tools/packaging/),
 so installed imports do not require `-I`. The package pins `mojo-compiler` to
-**exactly 1.2.0** and declares the glibc floor. Precompiled files are tied to
+**exactly 1.3.0** and declares the glibc floor. Precompiled files are tied to
 their compiler version; see [`mojo precompile`](https://mojolang.org/docs/cli/precompile/).
 The native bridge links against zlib. Pixi, rattler-build, Python,
 and the native compiler are development/build tools; Mojo and its existing SDK
@@ -240,7 +240,7 @@ channels = [
 platforms = [{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34" }]
 
 [dependencies]
-mojolt = { version = "==1.2.0", channel = "file:///absolute/path/to/mojolt/output" }
+mojolt = { version = "==1.3.0", channel = "file:///absolute/path/to/mojolt/output" }
 
 [tasks]
 build = 'mojo build app.mojo -Xlinker "$CONDA_PREFIX/lib/mojolt/transport.o" -Xlinker -lz -o app'
@@ -277,7 +277,7 @@ shutdown.
 | Relocatable `transport.o` | Existing behavior; retained as the default and exercised by the complete regression suite. |
 | Static `libmojolt_native.a` | Same combined object and direct calls; installed as an alternative and tested through WebSocket exchanges. |
 | Shared native library | Explicit linking compiled and ran a native-symbol probe, but requires a runtime library location. It is not installed or used by the package. |
-| Compiler system-libraries setting | Mojo 1.2.0 compiled and ran a native-symbol probe with the archive path in `MODULAR_MOJO_MAX_SYSTEM_LIBS`. This is environment configuration, rather than `.mojoc` metadata; the package does not set it. |
+| Compiler system-libraries setting | Mojo 1.3.0 compiled and ran a native-symbol probe with the archive path in `MODULAR_MOJO_MAX_SYSTEM_LIBS`. This is environment configuration, rather than `.mojoc` metadata; the package does not set it. |
 
 `python scripts/build.py native --shared` can build an experimental
 `libmojolt_native.so` for explicit linking. It is not a supported deployment
@@ -660,7 +660,7 @@ API. The Mojo Thread API requires an explicit, non-null, stable context pointer.
 Thread destruction joins owned handles; server workers are never silently
 detached. Context addresses remain stable until join. Interoperability tests
 exercise concurrent native threads, Mojo allocations/destruction, context
-passing, repeated joins, and initialization failures on Mojo 1.2.0. Python
+passing, repeated joins, and initialization failures on Mojo 1.3.0. Python
 interpreter access from worker callbacks is outside this verified contract.
 
 ## io_uring notifications through epoll
@@ -933,7 +933,7 @@ The message handler runs on its owning reactor thread. Long computations, databa
 [Source CI](https://github.com/ersh04/mojolt/actions/workflows/ci.yml) builds all
 targets and runs the complete test suite with GCC and Clang on Ubuntu 24.04
 x86_64 for pushes and pull requests to `main`, and for manual runs. It uses
-Python 3.14, Mojo 1.2.0, and the dependencies locked by uv.
+Python 3.14, Mojo 1.3.0, and the dependencies locked by uv.
 
 [Pixi packaging CI](https://github.com/ersh04/mojolt/actions/workflows/pixi.yml)
 also runs for version tags. Successful packaging runs retain the tested Conda
@@ -942,11 +942,11 @@ read-only repository permissions and MIT-licensed actions pinned to commit
 SHAs. Tags trigger validation and artifact creation; external channel uploads
 and GitHub Release creation are separate, explicitly configured operations.
 
-After completing the release checks above, tag version `1.2.0` with:
+After completing the release checks above, tag version `1.3.0` with:
 
 ```sh
-git tag v1.2.0
-git push origin v1.2.0
+git tag v1.3.0
+git push origin v1.3.0
 ```
 
 ## License

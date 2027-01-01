@@ -46,7 +46,7 @@ struct URI(Copyable, Movable):
             raise Error("InvalidURI: fragments are not allowed")
         var scheme = String("")
         var start = 0
-        var separator = uri.find("://")
+        var separator = uri.find("://").or_else(-1)
         if separator >= 0:
             scheme = String(uri[byte=:separator]).lower()
             if scheme not in ("ws", "wss", "http", "https"):
@@ -62,8 +62,9 @@ struct URI(Copyable, Movable):
         if not host:
             raise Error("InvalidURI: missing host")
         if not target or target.startswith("?"):
-            target = "/" + target
-        var query = target.find("?")
+            var prefixed = "/" + target
+            target = prefixed^
+        var query = target.find("?").or_else(-1)
         var path = String(target[byte=:query]) if query >= 0 else target
         var result = URI(
             _original_path=path, _hash="", scheme=scheme, path=path,
@@ -102,26 +103,26 @@ struct URI(Copyable, Movable):
         return self.request_uri
 
     def get_hostname(self) raises -> String:
-        var authority = String(self.host[byte=self.host.rfind("@")+1:])
+        var authority = String(self.host[byte=self.host.rfind("@").or_else(-1)+1:])
         if authority.startswith("["):
-            var end = authority.find("]")
+            var end = authority.find("]").or_else(-1)
             if end <= 1:
                 raise Error("InvalidURI: invalid IPv6 host")
             var tail = String(authority[byte=end+1:])
             if tail and not tail.startswith(":"):
                 raise Error("InvalidURI: invalid authority")
             return String(authority[byte=1:end])
-        var colon = authority.find(":")
+        var colon = authority.find(":").or_else(-1)
         if not authority or colon == 0 or "[" in authority or "]" in authority:
             raise Error("InvalidURI: invalid host")
-        if colon >= 0 and authority.find(":", start=colon+1) >= 0:
+        if colon >= 0 and authority.find(":", start=colon+1):
             raise Error("InvalidURI: IPv6 requires brackets")
         return String(authority[byte=:colon]) if colon >= 0 else authority
 
     def get_port(self) raises -> Int:
-        var authority = String(self.host[byte=self.host.rfind("@")+1:])
-        var start = authority.find("]") + 1 if authority.startswith("[") else 0
-        var colon = authority.find(":", start=start)
+        var authority = String(self.host[byte=self.host.rfind("@").or_else(-1)+1:])
+        var start = authority.find("]").or_else(-1) + 1 if authority.startswith("[") else 0
+        var colon = authority.find(":", start=start).or_else(-1)
         if colon < 0:
             return 443 if self.is_https() or self.is_wss() else 80
         var value = String(authority[byte=colon+1:])
@@ -139,11 +140,11 @@ struct URI(Copyable, Movable):
         return port
 
     def get_user_info(self) raises -> Optional[Tuple[String, String]]:
-        var end = self.host.rfind("@")
+        var end = self.host.rfind("@").or_else(-1)
         if end < 0:
             return None
         var credentials = String(self.host[byte=:end])
-        var colon = credentials.find(":")
+        var colon = credentials.find(":").or_else(-1)
         if colon < 0:
             return (decode_user_info(credentials), String(""))
         # Passwords may contain colons, so split only at the first colon
