@@ -86,7 +86,7 @@ def test_ipv4_conversion() raises:
     try:
         _ = inet_ntop[AF_INET, 1](address)
     except error:
-        assert_true(String(error).find("errno=") != -1)
+        assert_true("errno=" in String(error))
         failed = True
     assert_true(failed)
 

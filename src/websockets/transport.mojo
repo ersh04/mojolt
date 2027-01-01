@@ -6,7 +6,6 @@ Only the synchronous client uses the waiting facade backed by poll.
 
 from std.collections import Span
 from std.ffi import external_call
-from std.memory import OptionalPointer
 from mojolt.websockets.aliases import Bytes, DEFAULT_BUFFER_SIZE
 from mojolt.websockets.server_constants import ServerDefaults
 from mojolt.websockets.tls import TLSContext, TLSHandle, tls_error
@@ -250,7 +249,7 @@ def io_uring_available() -> Bool:
 struct Poller(Movable):
     """Merge io_uring completions and ordinary events in the same epoll instance."""
     var owner: Transport
-    var _uring: OptionalPointer[UInt8, MutUntrackedOrigin]
+    var _uring: Optional[Pointer[UInt8, MutUntrackedOrigin]]
     var ids: List[UInt64]
     var flags: List[UInt32]
 
@@ -268,7 +267,7 @@ struct Poller(Movable):
         self.ids = List[UInt64](length=POLL_BATCH_SIZE, fill=0)
         self.flags = List[UInt32](length=POLL_BATCH_SIZE, fill=0)
         if io_backend != IOBackend.EPOLL:
-            self._uring = external_call["ws_uring_new", OptionalPointer[UInt8, MutUntrackedOrigin]](fd, UInt32(io_uring_entries), UInt32(max_connections))
+            self._uring = external_call["ws_uring_new", Optional[Pointer[UInt8, MutUntrackedOrigin]]](fd, UInt32(io_uring_entries), UInt32(max_connections))
             if not self._uring:
                 var error = external_call["ws_errno", Int32]()
                 if io_backend != IOBackend.AUTO or external_call["ws_uring_fallback_error", Int32](error) == 0:

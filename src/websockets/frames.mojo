@@ -20,7 +20,6 @@ from std.bit import byte_swap
 from std.collections import Dict, Optional, Span
 from std.collections.string import StringSpan
 from std.memory import Pointer, bitcast, unsafe_memcmp
-from std.sys.info import is_big_endian
 
 from mojolt.websockets.streams import StreamReader, Streamable
 from mojolt.websockets.utils.string import Bytes, ByteWriter

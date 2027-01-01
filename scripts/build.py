@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-MOJO_VERSION = "1.2.0"
+MOJO_VERSION = "1.3.0"
 NATIVE_SOURCES = ("transport", "threading", "control", "tls", "uring", "deflate")
 TARGETS = {
     "benchmark-server": "scripts/benchmark_ws_server.mojo",

@@ -7,7 +7,6 @@ These older address representations must not be used as IPv6 sockaddr values.
 
 # This code is taken from a publicly available repository distributed under the terms of the MIT license:
 # https://github.com/msaelices/mojo-websockets/blob/main/LICENSE
-from std.memory import OptionalPointer
 from mojolt.websockets.aliases import CPointer
 from std.collections import Optional
 from std.sys.info import align_of, size_of
@@ -292,7 +291,7 @@ def resolve_internet_addr(network: String, address: String) raises -> TCPAddr:
 
 
 def join_host_port(host: String, port: String) -> String:
-    if host.find(":") != -1:  # must be IPv6 literal
+    if ":" in host:  # must be IPv6 literal
         return "[" + host + "]:" + port
     return host + ":" + port
 
@@ -313,14 +312,14 @@ struct HostPort(Copyable, Movable):
 def split_host_port(hostport: String) raises -> HostPort:
     var host: String
     var port: String
-    var colon_index = hostport.rfind(":")
+    var colon_index = hostport.rfind(":").or_else(-1)
     var j: Int = 0
     var k: Int = 0
 
     if colon_index == -1:
         raise missingPortError
     if hostport[byte=0] == "[":
-        var end_bracket_index = hostport.find("]")
+        var end_bracket_index = hostport.find("]").or_else(-1)
         if end_bracket_index == -1:
             raise Error("missing ']' in address")
         if end_bracket_index + 1 == hostport.byte_length():
@@ -336,11 +335,11 @@ def split_host_port(hostport: String) raises -> HostPort:
                 raise missingPortError
     else:
         host = String(hostport[byte=:colon_index])
-        if host.find(":") != -1:
+        if ":" in host:
             raise tooManyColonsError
-    if String(hostport[byte=j:]).find("[") != -1:
+    if "[" in hostport[byte=j:]:
         raise Error("unexpected '[' in address")
-    if String(hostport[byte=k:]).find("]") != -1:
+    if "]" in hostport[byte=k:]:
         raise Error("unexpected ']' in address")
     port = String(hostport[byte = colon_index + 1 :])
 
@@ -360,7 +359,7 @@ def parse_address(address: String) raises -> Tuple[String, UInt16]:
     Returns:
         A tuple containing the host and port.
     """
-    var colon_index = address.rfind(":")
+    var colon_index = address.rfind(":").or_else(-1)
     if colon_index == -1:
         raise MissingPortError
 
@@ -370,7 +369,7 @@ def parse_address(address: String) raises -> Tuple[String, UInt16]:
     var k: Int = 0
 
     if address[byte=0] == "[":
-        var end_bracket_index = address.find("]")
+        var end_bracket_index = address.find("]").or_else(-1)
         if end_bracket_index == -1:
             raise Error("missing ']' in address")
 
@@ -387,12 +386,12 @@ def parse_address(address: String) raises -> Tuple[String, UInt16]:
                 raise MissingPortError
     else:
         host = String(address[byte=:colon_index])
-        if host.find(":") != -1:
+        if ":" in host:
             raise TooManyColonsError
 
-    if String(address[byte=j:]).find("[") != -1:
+    if "[" in address[byte=j:]:
         raise Error("unexpected '[' in address")
-    if String(address[byte=k:]).find("]") != -1:
+    if "]" in address[byte=k:]:
         raise Error("unexpected ']' in address")
 
     port = String(address[byte = colon_index + 1 :])
@@ -455,9 +454,9 @@ struct addrinfo_macos(AddrInfo, Copyable, Movable):
     var ai_socktype: c_int
     var ai_protocol: c_int
     var ai_addrlen: socklen_t
-    var ai_canonname: OptionalPointer[c_char, MutUntrackedOrigin]
-    var ai_addr: OptionalPointer[sockaddr, MutUntrackedOrigin]
-    var ai_next: OptionalPointer[c_void, MutUntrackedOrigin]
+    var ai_canonname: Optional[Pointer[c_char, MutUntrackedOrigin]]
+    var ai_addr: Optional[Pointer[sockaddr, MutUntrackedOrigin]]
+    var ai_next: Optional[Pointer[c_void, MutUntrackedOrigin]]
 
     def __init__(out self):
         self.ai_flags = 0
@@ -473,7 +472,7 @@ struct addrinfo_macos(AddrInfo, Copyable, Movable):
         var hints = Self()
         hints.ai_family = Int32(AF_INET)
         hints.ai_socktype = Int32(SOCK_STREAM)
-        var result: OptionalPointer[Self, MutUntrackedOrigin] = None
+        var result: Optional[Pointer[Self, MutUntrackedOrigin]] = None
         getaddrinfo(host, String(), hints, result)
         if not result:
             raise Error("getaddrinfo returned no addresses")
@@ -505,9 +504,9 @@ struct addrinfo_unix(AddrInfo, Copyable, Movable):
     var ai_socktype: c_int
     var ai_protocol: c_int
     var ai_addrlen: socklen_t
-    var ai_addr: OptionalPointer[sockaddr, MutUntrackedOrigin]
-    var ai_canonname: OptionalPointer[c_char, MutUntrackedOrigin]
-    var ai_next: OptionalPointer[c_void, MutUntrackedOrigin]
+    var ai_addr: Optional[Pointer[sockaddr, MutUntrackedOrigin]]
+    var ai_canonname: Optional[Pointer[c_char, MutUntrackedOrigin]]
+    var ai_next: Optional[Pointer[c_void, MutUntrackedOrigin]]
 
     def __init__(
         out self,
@@ -530,7 +529,7 @@ struct addrinfo_unix(AddrInfo, Copyable, Movable):
         var hints = Self()
         hints.ai_family = Int32(AF_INET)
         hints.ai_socktype = Int32(SOCK_STREAM)
-        var result: OptionalPointer[Self, MutUntrackedOrigin] = None
+        var result: Optional[Pointer[Self, MutUntrackedOrigin]] = None
         getaddrinfo(host, String(), hints, result)
         if not result:
             raise Error("getaddrinfo returned no addresses")
@@ -630,9 +629,9 @@ def _getaddrinfo[
     T: AddrInfo
 ](
     node: Pointer[mut=False, c_char, _],
-    service: OptionalPointer[c_char, ImmUntrackedOrigin],
+    service: Optional[Pointer[c_char, ImmUntrackedOrigin]],
     hints: Pointer[T, _],
-    result: Pointer[OptionalPointer[T, MutUntrackedOrigin], _],
+    result: Pointer[Optional[Pointer[T, MutUntrackedOrigin]], _],
 ) -> c_int:
     return external_call["getaddrinfo", c_int](node, service, hints, result)
 
@@ -643,10 +642,10 @@ def getaddrinfo[
     var node: String,
     var service: String,
     hints: T,
-    mut res: OptionalPointer[T, MutUntrackedOrigin],
+    mut res: Optional[Pointer[T, MutUntrackedOrigin]],
 ) raises:
     # Pass an empty service as NULL rather than a pointer to an empty string
-    var service_ptr: OptionalPointer[c_char, ImmUntrackedOrigin] = None
+    var service_ptr: Optional[Pointer[c_char, ImmUntrackedOrigin]] = None
     if service.byte_length() > 0:
         service_ptr = (
             service.unsafe_ptr()

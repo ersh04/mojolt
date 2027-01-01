@@ -61,7 +61,7 @@ platforms = [{{ name = "linux-64-glibc234", platform = "linux-64", glibc = "2.34
 
 [dependencies]
 mojolt = {{ version = "=={version}", build = {quote(package["build"])}, channel = {quote(channel_url)} }}
-mojo-compiler = "==1.2.0"
+mojo-compiler = "==1.3.0"
 python = ">=3.14,<3.15"
 
 [tasks]
