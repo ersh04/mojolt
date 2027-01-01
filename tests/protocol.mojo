@@ -566,6 +566,44 @@ def test_route_adapter_tracks_public_handler_replacement() raises:
     assert_true(Bool(copied.handlers[0]._borrowed()))
 
 
+def test_route_template_precedence_and_copy() raises:
+    var router = Router()
+    router.add[borrowed_route_handler]("/*")
+    router.add[borrowed_route_handler]("/chat/*")
+    router.add[borrowed_route_handler]("/chat/{room_id}")
+    router.add[borrowed_route_handler]("/chat")
+    router.add[borrowed_route_handler]("/chat/admin")
+    router.add[borrowed_route_handler]("/users/{user_id}/events")
+    router.add[borrowed_route_handler]("/users/admin/{event}")
+    router.add[borrowed_route_handler]("/file*.txt")
+    var copied = router.copy()
+    for test in [
+        ("/", 0), ("/Chat", 0), ("/chat", 3), ("/chat/", 1),
+        ("/chat/admin", 4), ("/chat/room", 2), ("/chat/room/topic", 1),
+        ("/users/12/events", 5), ("/users/admin/events", 6),
+        ("/users//events", 0), ("/file*.txt", 7), ("no/leading/slash", -1),
+    ]:
+        assert_equal(copied.resolve(test[0]), test[1])
+
+
+def test_invalid_route_templates_leave_router_unchanged() raises:
+    var router = Router()
+    router.add[borrowed_route_handler]("/chat/{room_id}")
+    for path in [
+        "/chat/{another}", "/chat/{}", "/chat/{2id}", "/chat/{id",
+        "/{id}/{id}", "/chat/*/topic", "/chat/*?sort=1",
+    ]:
+        var rejected = False
+        try:
+            router.add[borrowed_route_handler](path)
+        except:
+            rejected = True
+        assert_true(rejected)
+        assert_equal(len(router.handlers), 1)
+    assert_equal(router.resolve("/chat/a"), 0)
+    assert_equal(router.resolve("/chat/"), -1)
+
+
 def main() raises:
     var cases: List[Tuple[String, TestCase]] = [
         ("test_queue_reservation_transfer", test_queue_reservation_transfer),
@@ -606,6 +644,8 @@ def main() raises:
         ("test_integer_pack_rejects_overflow", test_integer_pack_rejects_overflow),
         ("test_percent_encoded_credentials", test_percent_encoded_credentials),
         ("test_route_adapter_tracks_public_handler_replacement", test_route_adapter_tracks_public_handler_replacement),
+        ("test_route_template_precedence_and_copy", test_route_template_precedence_and_copy),
+        ("test_invalid_route_templates_leave_router_unchanged", test_invalid_route_templates_leave_router_unchanged),
         ("test_nonminimal_length_precedes_size_policy", test_nonminimal_length_precedes_size_policy),
         ("test_http_chunk_terminator_inside_payload", test_http_chunk_terminator_inside_payload),
         ("test_http_chunk_rejects_invalid_size_and_delimiter", test_http_chunk_rejects_invalid_size_and_delimiter),

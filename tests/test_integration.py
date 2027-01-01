@@ -514,6 +514,52 @@ class RoutingIntegration(unittest.TestCase):
         self.assertTrue(select.select([self.process.stdout], [], [], 2)[0])
         self.assertEqual(self.process.stdout.readline().strip(), "CLOSED 1000 done")
 
+    def test_exact_parameter_and_wildcard_routes(self):
+        for target, expected in [
+            (b"/chat", b"message"),
+            (b"/chat/admin", b"message"),
+            (b"/chat/green%2Fblue?token=1", b"green%2Fblue|-|-|token=1"),
+            (b"/users/42/events", b"-|42|-|"),
+            (b"/notifications/team/42", b"-|-|team/42|"),
+            (b"/notifications/", b"-|-||"),
+        ]:
+            with self.subTest(target=target):
+                peer, headers = self.connect(target)
+                self.assertIn(b"101 switching", headers)
+                peer.sock.sendall(frame(b"message", 1))
+                self.assertEqual(peer.recv_frame(), (1, expected))
+        for target in (b"/chat/", b"/chat/x/y", b"/Chat/x", b"/users//events", b"/notifications"):
+            with self.subTest(target=target):
+                _, headers = self.connect(target)
+                self.assertTrue(headers.startswith(b"http/1.1 404"), headers)
+
+    def test_route_group_checks_hooks_and_limits(self):
+        group_auth = b"X-Test: yes\r\n"
+        room_auth = b"X-Room: yes\r\n"
+        for extra, code in [(room_auth, 403), (group_auth, 401)]:
+            _, headers = self.connect(b"/private/blue", extra)
+            self.assertTrue(headers.startswith(f"http/1.1 {code}".encode()), headers)
+
+        peer, headers = self.connect(b"/private/blue", group_auth + room_auth)
+        self.assertIn(b"101 switching", headers)
+        self.assertEqual(peer.recv_frame(), (1, b"blue"))
+        self.assertEqual(peer.recv_frame(), (1, b"512"))
+        self.assertEqual(peer.recv_frame(), (1, b"room"))
+        peer.sock.sendall(frame(b"12345678", 1))
+        self.assertEqual(peer.recv_frame(), (1, b"12345678"))
+        peer.sock.sendall(frame(b"\x03\xe8", 8))
+        self.assertEqual(peer.recv_frame(), (8, b"\x03\xe8"))
+        self.assertTrue(select.select([self.process.stdout], [], [], 2)[0])
+        self.assertEqual(self.process.stdout.readline().strip(), "GROUP CLOSED room blue 1000")
+
+        shared, headers = self.connect(b"/private", group_auth)
+        self.assertIn(b"101 switching", headers)
+        self.assertEqual(shared.recv_frame(), (1, b"private"))
+        self.assertEqual(shared.recv_frame(), (1, b"512"))
+        shared.sock.sendall(frame(b"12345", 2, False) + frame(b"6789", 0))
+        kind, payload = shared.recv_frame()
+        self.assertEqual((kind, int.from_bytes(payload[:2], "big")), (8, 1009))
+
     def test_negotiation_and_compressed_fragments(self):
         extra = (b"Sec-WebSocket-Protocol: other\r\nSec-WebSocket-Protocol: upper.v1\r\n"
                  b"Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n")

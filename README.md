@@ -392,11 +392,33 @@ def main() raises:
 
 The handler receives a complete text or binary message, including messages assembled from multiple WebSocket fragments. Use `connection.is_text()` to distinguish the message type and the connection's send methods to reply to that client.
 
-The router matches the exact, case-sensitive path once before Upgrade. Query
-parameters are available as `connection.query_string` and do not participate in
-matching. The handler can also read `connection.path` and `connection.subprotocol`.
-Unknown paths return HTTP 404. Duplicate routes fail at registration. Existing
-`Server[handler](host, port)` callers retain a catch-all route.
+The router matches the raw, case-sensitive path before upgrading the connection.
+Exact paths use a dictionary lookup and take precedence over templates. Query
+parameters remain available as `connection.query_string`. The handler can also
+read `connection.path` and `connection.subprotocol`. Unknown paths return HTTP 404.
+`Server[handler](host, port)` retains its catch-all route.
+
+```mojo
+router.add[echo]("/chat")
+router.add[echo]("/chat/{room_id}")
+router.add[echo]("/users/{user_id}/events")
+router.add[echo]("/notifications/*")
+```
+
+A named parameter captures one nonempty path segment. Read it with
+`connection.path_param("room_id")`. A terminal `*` captures everything after its
+preceding slash, including further slashes. Read it with
+`connection.wildcard_tail()`. For example, `/notifications/a/b` captures `a/b`,
+`/notifications/` captures an empty string, and `/notifications` requires its
+own route. Both accessors return `Optional[String]` and preserve the original
+percent encoding.
+
+When templates overlap, the first differing segment decides precedence.
+A literal outranks a named parameter, and a named parameter outranks a
+wildcard. Registration order does not affect the match. Parameter names use
+ASCII letters, digits and underscores and start with a letter or underscore.
+Registration rejects duplicate exact paths, equivalent templates such as
+`/chat/{room_id}` and `/chat/{id}`, and repeated names in one template.
 
 Each call to `router.add[handler]` accepts these optional hooks.
 
@@ -406,7 +428,29 @@ Each call to `router.add[handler]` accepts these optional hooks.
 | `on_open` | `def(mut connection: WSConnection) raises` runs once after queuing HTTP 101, before the first message. |
 | `on_close` | `def(mut connection: WSConnection, code: Int, reason: String) raises` runs once after transport cleanup for an upgraded connection. Code 1005 indicates an empty Close and 1006 indicates no Close was received. |
 
-For a complete example with an authorization check and lifecycle hooks, see
+Use `RouteGroup` from `mojolt.websockets.sync.server` to share a literal prefix,
+a request check, lifecycle hooks and per-connection limits. Pass the group to
+each registration that should use its settings.
+
+```mojo
+var private_routes = RouteGroup(
+    "/private", check_request=check_request, on_open=opened, on_close=closed,
+    max_message_size=4096, max_pending_bytes=16384,
+)
+router.add[echo]("/", group=private_routes.copy())
+router.add[echo]("/chat/{room_id}", group=private_routes^)
+```
+
+The example registers `/private` and `/private/chat/{room_id}`. The group check
+runs first and short-circuits the route check when it rejects the request.
+The group opens before the route and closes after it. Path parameters are
+available to both sets of lifecycle hooks. Optional limits lower the server's
+message-size and pending-output limits for each upgraded connection in the
+group. The message-size limit applies to incoming and outgoing messages,
+including fragmented messages. Set `max_message_size` to a positive byte
+count and `max_pending_bytes` to at least 256 bytes.
+
+For the request checks and lifecycle handlers, see
 [the server fixture](tests/server_fixture.mojo).
 
 To build your own application, save it as `your_app.mojo` and run:

@@ -15,6 +15,7 @@ from mojolt.websockets.server_constants import (
 )
 from mojolt.websockets.http import HTTPRequest, HTTPResponse, StatusCode, StatusText
 from mojolt.websockets.sync.deadlines import Deadlines
+from mojolt.websockets.sync.routing import _RouteCaptures, _RoutePattern, _path_boundaries
 from mojolt.websockets.treading.budget import QueueBudget, Reservation, DEFAULT_QUEUE_BYTES
 from mojolt.websockets.logger import logger
 from mojolt.websockets.protocol import CONNECTING, OPEN, CLOSING, CLOSED
@@ -84,6 +85,7 @@ struct WSConnection(Movable):
     var tls_ready_at: Int
     var _local_ready: Bool
     var _route: Int
+    var _captures: Optional[_RouteCaptures]
     var _output: Reservation
     var _input: Reservation
     var path: String
@@ -120,25 +122,48 @@ struct WSConnection(Movable):
         self.tls_ready_at = self.accepted_at if self.conn.tls_ready() else TLS_PENDING
         self._local_ready = False
         self._route = NO_ROUTE
+        self._captures = None
         self._output = Reservation(budget)
         self._input = Reservation(budget)
         self.path = ""
         self.query_string = ""
         self.subprotocol = ""
 
+    def path_param(self, name: String) -> Optional[String]:
+        """Get a named path segment from the successful upgrade."""
+        if self._captures:
+            return self._captures.value().get(name)
+        return None
+
+    def wildcard_tail(self) -> Optional[String]:
+        """Get the raw suffix matched by a terminal wildcard."""
+        if self._captures:
+            return self._captures.value().tail
+        return None
+
+    def _invoke_close(mut self, callback: CloseHandler, code: Int, reason: String):
+        try:
+            callback(self, code, reason)
+        except error:
+            logger.debug("Close handler failed: ", error)
+
     def _notify_close(mut self, router: Router):
         if self._route == NO_ROUTE:
             return
         ref route = router.handlers[self._route]
         self._route = NO_ROUTE
+        var group_close: Optional[CloseHandler] = None
+        if route._group:
+            group_close = route._group.value()._on_close
+        if not route.on_close and not group_close:
+            return
+        var received = self.protocol.get_close_rcvd()
+        var code = Int(received.value().code) if received else CloseCode.CLOSE_CODE_ABNORMAL_CLOSURE
+        var reason = received.value().reason if received else ""
         if route.on_close:
-            var received = self.protocol.get_close_rcvd()
-            var code = Int(received.value().code) if received else CloseCode.CLOSE_CODE_ABNORMAL_CLOSURE
-            var reason = received.value().reason if received else ""
-            try:
-                route.on_close.value()(self, code, reason)
-            except error:
-                logger.debug("Close handler failed: ", error)
+            self._invoke_close(route.on_close.value(), code, reason)
+        if group_close:
+            self._invoke_close(group_close.value(), code, reason)
 
     def identifier(self) -> ConnectionId:
         """Return a run-scoped ID suitable for cross-thread commands."""
@@ -357,6 +382,42 @@ def _missing(mut conn: WSConnection, data: Span[Byte, _]) raises:
     raise Error("No WebSocket route configured")
 
 
+struct RouteGroup(Copyable, Movable):
+    """Apply shared settings to routes registered under a fixed path prefix."""
+
+    var _prefix: String
+    var _check_request: Optional[RequestHandler]
+    var _on_open: Optional[OpenHandler]
+    var _on_close: Optional[CloseHandler]
+    var _max_message_size: Optional[Int]
+    var _max_pending_bytes: Optional[Int]
+
+    def __init__(
+        out self, prefix: String, *, check_request: Optional[RequestHandler] = None,
+        on_open: Optional[OpenHandler] = None, on_close: Optional[CloseHandler] = None,
+        max_message_size: Optional[Int] = None, max_pending_bytes: Optional[Int] = None,
+    ) raises:
+        if (not prefix.startswith("/") or "?" in prefix or "#" in prefix
+            or (prefix != "/" and prefix.endswith("/"))):
+            raise Error("Invalid route group prefix: ", prefix)
+        if ("*" in prefix or "{" in prefix or "}" in prefix) and _RoutePattern(prefix).dynamic:
+            raise Error("Route group prefix must be a literal path: ", prefix)
+        if ((max_message_size and max_message_size.value() <= 0)
+            or (max_pending_bytes and max_pending_bytes.value() < ReactorLimits.MIN_PENDING_BYTES)):
+            raise Error("Invalid route group limits")
+        self._prefix = prefix
+        self._check_request = check_request
+        self._on_open = on_open
+        self._on_close = on_close
+        self._max_message_size = max_message_size
+        self._max_pending_bytes = max_pending_bytes
+
+    def _join(self, path: String) -> String:
+        if self._prefix == "/":
+            return path
+        return self._prefix if path == "/" else self._prefix + path
+
+
 struct Route(Copyable, Movable):
     var handler: MessageHandler
     var on_open: Optional[OpenHandler]
@@ -366,6 +427,8 @@ struct Route(Copyable, Movable):
     var compression: Bool
     var _borrowed_handler: Optional[_BorrowedHandler]
     var _borrowed_source: MessageHandler
+    var _pattern: Optional[_RoutePattern]
+    var _group: Optional[RouteGroup]
 
     def _borrowed(self) -> Optional[_BorrowedHandler]:
         # Thin callbacks occupy one pointer word. Replacing the public handler
@@ -378,7 +441,8 @@ struct Route(Copyable, Movable):
     def __init__(out self, handler: MessageHandler, on_open: Optional[OpenHandler],
         on_close: Optional[CloseHandler], check_request: Optional[RequestHandler],
         var subprotocols: List[String], compression: Bool, *,
-        borrowed_handler: Optional[_BorrowedHandler] = None):
+        borrowed_handler: Optional[_BorrowedHandler] = None,
+        var pattern: Optional[_RoutePattern] = None, var group: Optional[RouteGroup] = None):
         self.handler = handler
         self.on_open = on_open
         self.on_close = on_close
@@ -387,6 +451,19 @@ struct Route(Copyable, Movable):
         self.compression = compression
         self._borrowed_handler = borrowed_handler
         self._borrowed_source = handler
+        self._pattern = pattern^
+        self._group = group^
+
+    def _rejection(self, request: HTTPRequest) raises -> Optional[HTTPResponse]:
+        if self._group:
+            var check = self._group.value()._check_request
+            if check:
+                var rejected = check.value()(request)
+                if rejected:
+                    return rejected^
+        if self.check_request:
+            return self.check_request.value()(request)
+        return None
 
 
 struct Router(Copyable, Movable):
@@ -394,24 +471,62 @@ struct Router(Copyable, Movable):
     var routes: Dict[String, Int]
     var handlers: List[Route]
     var fallback: Int
+    var _pattern_routes: List[Int]
 
     def __init__(out self):
         self.routes = Dict[String, Int]()
         self.handlers = List[Route]()
         self.fallback = NO_ROUTE
+        self._pattern_routes = List[Int]()
 
     def add[handler: ConnHandler](mut self, path: String, *, on_open: Optional[OpenHandler] = None,
         on_close: Optional[CloseHandler] = None, check_request: Optional[RequestHandler] = None,
-        subprotocols: List[String] = List[String](), compression: Bool = ServerDefaults.COMPRESSION) raises:
-        if not path.startswith("/") or "?" in path or "#" in path or path in self.routes:
-            raise Error("Invalid or duplicate route: ", path)
+        subprotocols: List[String] = List[String](), compression: Bool = ServerDefaults.COMPRESSION,
+        var group: Optional[RouteGroup] = None) raises:
+        if not path.startswith("/") or "?" in path or "#" in path:
+            raise Error("Invalid route: ", path)
+        var full_path = group.value()._join(path) if group else path
         _ = Negotiation(subprotocols).offer()
-        self.routes[path] = len(self.handlers)
-        self.handlers.append(Route(_dispatch[handler], on_open, on_close, check_request, subprotocols.copy(), compression, borrowed_handler=_dispatch_borrowed[handler]))
+        var index = len(self.handlers)
+        var pattern: Optional[_RoutePattern] = None
+        if "*" in full_path or "{" in full_path or "}" in full_path:
+            var parsed = _RoutePattern(full_path)
+            if parsed.dynamic:
+                var position = len(self._pattern_routes)
+                for i in range(len(self._pattern_routes)):
+                    ref existing = self.handlers[self._pattern_routes[i]]._pattern.value()
+                    var order = parsed.compare(existing)
+                    if order == 0:
+                        raise Error("Duplicate route template: ", full_path)
+                    if order > 0:
+                        position = i
+                        break
+                self._pattern_routes.insert(position, index)
+                pattern = parsed^
+        if not pattern:
+            if full_path in self.routes:
+                raise Error("Duplicate route: ", full_path)
+            self.routes[full_path] = index
+        self.handlers.append(Route(
+            _dispatch[handler], on_open, on_close, check_request, subprotocols.copy(), compression,
+            borrowed_handler=_dispatch_borrowed[handler], pattern=pattern^, group=group^,
+        ))
 
     def resolve(self, path: String) raises -> Int:
-        if path in self.routes:
-            return self.routes[path]
+        var exact = self.routes.get(path)
+        if exact:
+            return exact.value()
+        if self._pattern_routes:
+            return self._resolve_template(path)
+        return self.fallback
+
+    @no_inline
+    def _resolve_template(self, path: String) raises -> Int:
+        if path.startswith("/"):
+            var bounds = _path_boundaries(path)
+            for route in self._pattern_routes:
+                if self.handlers[route]._pattern.value().matches(path, bounds):
+                    return route
         return self.fallback
 
     def handshake(self, mut protocol: ServerProtocol, request: HTTPRequest) raises -> Tuple[Int, HTTPResponse]:
@@ -425,12 +540,17 @@ struct Router(Copyable, Movable):
         if response.status_code == StatusCode.SWITCHING_PROTOCOLS:
             if route == NO_ROUTE:
                 response = protocol.reject(StatusCode.NOT_FOUND, StatusText.NOT_FOUND, "Unknown WebSocket route")
-            elif self.handlers[route].check_request:
-                var rejection = self.handlers[route].check_request.value()(request)
+            else:
+                ref selected = self.handlers[route]
+                var rejection = selected._rejection(request)
                 if rejection:
                     if rejection.value().status_code < StatusCode.MULTIPLE_CHOICES:
                         raise Error("Request validation must return a rejection or None")
                     response = rejection.take()
+                elif selected._group:
+                    var limit = selected._group.value()._max_message_size
+                    if limit:
+                        protocol.max_size = min(protocol.max_size, limit.value())
         return (route, response^)
 
 
@@ -965,10 +1085,18 @@ struct Server[handler: ConnHandler = _missing](Movable, WorkerReactor):
             client.path = request.value().uri.path
             client.query_string = request.value().uri.query_string
             client.subprotocol = client.protocol.negotiation.selected
-            var callback = router.handlers[route].on_open
+            ref selected = router.handlers[route]
             client._route = route
-            if callback:
-                callback.value()(client)
+            if selected._pattern:
+                client._captures = selected._pattern.value().captures(client.path)
+            if selected._group:
+                ref group = selected._group.value()
+                if group._max_pending_bytes:
+                    client.max_pending_bytes = min(client.max_pending_bytes, group._max_pending_bytes.value())
+                if group._on_open:
+                    group._on_open.value()(client)
+            if selected.on_open:
+                selected.on_open.value()(client)
 
     @staticmethod
     @no_inline
